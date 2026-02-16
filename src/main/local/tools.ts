@@ -510,18 +510,7 @@ export const LOCAL_TOOL_DEFINITIONS: LocalToolDefinition[] = [
       required: ['filename', 'format', 'content'],
     },
   },
-  {
-    name: 'delegate_research',
-    description: 'Delegate a focused research task (Topic + Angle) to a specialized sub-agent ("co-worker"). The sub-agent will perform searches and summarize findings. Use this to parallelize research on different aspects of a topic.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        topic: { type: 'string', description: 'The main topic to research.' },
-        angle: { type: 'string', description: 'The specific sub-topic or angle to focus on.' },
-      },
-      required: ['topic', 'angle'],
-    },
-  },
+
 ];
 
 export async function executeLocalTool(
@@ -544,8 +533,7 @@ export async function executeLocalTool(
       return toolProcessManager(input);
     case 'create_document':
       return toolCreateDocument(input, context);
-    case 'delegate_research':
-      return toolDelegateResearch(input);
+
     default:
       return `Unknown tool: ${toolName}`;
   }
@@ -1296,10 +1284,4 @@ function shellSingleQuote(text: string): string {
   return `'${text.replace(/'/g, `'\\''`)}'`;
 }
 
-async function toolDelegateResearch(input: {
-  topic?: string;
-  angle?: string;
-}): Promise<string> {
-  const { delegateResearch } = await import('../llm/agents/research-agent');
-  return delegateResearch(String(input?.topic || ''), String(input?.angle || ''));
-}
+// delegate_research removed — replaced by deep_research tool in tool-loop.ts

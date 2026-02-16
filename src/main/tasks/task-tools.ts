@@ -63,7 +63,7 @@ export const TASK_TOOL_DEFINITIONS: Tool[] = [
                 },
                 model: {
                     type: 'string',
-                    description: 'Model to use. Use "haiku" for simple checks, "sonnet" for browser/complex tasks. Omit to use default.',
+                    description: 'Model to use. Use "haiku" for simple checks, "sonnet" for most browser/complex tasks, or "opus"/"claude-opus-4-6" for large multi-step tasks. Omit to use default.',
                 },
             },
             required: ['description', 'trigger_type', 'trigger_config', 'execution_prompt'],
@@ -163,7 +163,7 @@ export const TASK_TOOL_DEFINITIONS: Tool[] = [
                 },
                 model: {
                     type: 'string',
-                    description: 'New model: "haiku" or "sonnet".',
+                    description: 'New model: "haiku", "sonnet", or "opus" (or full model ID like "claude-opus-4-6").',
                 },
                 approval_mode: {
                     type: 'string',

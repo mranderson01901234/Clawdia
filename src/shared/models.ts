@@ -183,3 +183,111 @@ export function resolveModelId(input: string): string {
 
   return DEFAULT_MODEL;
 }
+
+// ============================================================================
+// MODEL-AWARE RUNTIME LIMITS
+// ============================================================================
+//
+// Centralises every constant that should vary by model tier / maxOutputTokens.
+// Consumed by tool-loop, client, stream, and renderer modules so behaviour
+// scales correctly from Haiku 3 (4 K output) to Opus 4.6 (128 K output).
+// ============================================================================
+
+export interface ModelLimits {
+  /** Hard ceiling for max_tokens sent to the API (respects model output cap). */
+  maxOutputTokens: number;
+  /** How many tokens of conversation history to keep before trimming. */
+  historyTokenBudget: number;
+  /** Milliseconds before we consider the stream stalled and abort. */
+  ttfbTimeoutMs: number;
+  /** Interval between heartbeat thinking-indicator updates (renderer). */
+  heartbeatIntervalMs: number;
+  /** Estimated token count at which emergency compression fires. */
+  emergencyCompressionThreshold: number;
+  /** Warning threshold (log only, no action yet). */
+  compressionWarningThreshold: number;
+  /** Number of recent tool_result messages kept at full size. */
+  keepFullToolResults: number;
+  /** Max tool calls before prompting the user to continue. */
+  maxToolCalls: number;
+  /** Max iterations of the tool loop. */
+  maxToolIterations: number;
+  /** How many times we retry after a capability-denial hallucination. */
+  capabilityDenialMaxIteration: number;
+  /** Friendly label for thinking-indicator messaging (e.g. "Deep analysis"). */
+  thinkingLabel: string;
+  /** Max tokens for the forced final response at tool limit. */
+  forceFinalMaxTokens: number;
+  /** Minimum response length (chars) before showing "Rendering response..." placeholder. */
+  renderPlaceholderMinChars: number;
+}
+
+const HAIKU_LIMITS: Omit<ModelLimits, 'maxOutputTokens'> = {
+  historyTokenBudget: 5_000,
+  ttfbTimeoutMs: 30_000,
+  heartbeatIntervalMs: 8_000,
+  emergencyCompressionThreshold: 40_000,
+  compressionWarningThreshold: 30_000,
+  keepFullToolResults: 2,
+  maxToolCalls: 25,
+  maxToolIterations: 20,
+  capabilityDenialMaxIteration: 3,
+  thinkingLabel: 'Processing',
+  forceFinalMaxTokens: 4_096,
+  renderPlaceholderMinChars: 2_000,
+};
+
+const SONNET_LIMITS: Omit<ModelLimits, 'maxOutputTokens'> = {
+  historyTokenBudget: 10_000,
+  ttfbTimeoutMs: 90_000,
+  heartbeatIntervalMs: 10_000,
+  emergencyCompressionThreshold: 60_000,
+  compressionWarningThreshold: 50_000,
+  keepFullToolResults: 4,
+  maxToolCalls: 50,
+  maxToolIterations: 40,
+  capabilityDenialMaxIteration: 2,
+  thinkingLabel: 'Analyzing',
+  forceFinalMaxTokens: 8_192,
+  renderPlaceholderMinChars: 2_000,
+};
+
+const OPUS_LIMITS: Omit<ModelLimits, 'maxOutputTokens'> = {
+  historyTokenBudget: 20_000,
+  ttfbTimeoutMs: 300_000,
+  heartbeatIntervalMs: 12_000,
+  emergencyCompressionThreshold: 120_000,
+  compressionWarningThreshold: 80_000,
+  keepFullToolResults: 8,
+  maxToolCalls: 80,
+  maxToolIterations: 60,
+  capabilityDenialMaxIteration: 2,
+  thinkingLabel: 'Deep analysis',
+  forceFinalMaxTokens: 16_384,
+  renderPlaceholderMinChars: 3_000,
+};
+
+const TIER_LIMITS: Record<ModelTier, Omit<ModelLimits, 'maxOutputTokens'>> = {
+  haiku: HAIKU_LIMITS,
+  sonnet: SONNET_LIMITS,
+  opus: OPUS_LIMITS,
+};
+
+/**
+ * Return runtime limits tuned for the given model.
+ *
+ * Falls back to Sonnet-tier defaults for unknown model IDs.
+ */
+export function getModelLimits(modelId: string): ModelLimits {
+  const config = getModelConfig(modelId);
+  const tier = config?.tier ?? 'sonnet';
+  const tierLimits = TIER_LIMITS[tier];
+  const maxOutput = config?.maxOutputTokens ?? 64_000;
+
+  return {
+    ...tierLimits,
+    maxOutputTokens: maxOutput,
+    // Clamp forceFinalMaxTokens to model's actual max
+    forceFinalMaxTokens: Math.min(tierLimits.forceFinalMaxTokens, maxOutput),
+  };
+}

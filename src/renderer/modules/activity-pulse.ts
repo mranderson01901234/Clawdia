@@ -7,6 +7,7 @@
 // see what the agent is doing (browser, headless browser, local tools, etc.).
 
 import type { CapabilityRuntimeEvent, ToolExecCompleteEvent, ToolExecStartEvent } from '../../shared/types';
+import { getModelLabel } from '../../shared/models';
 import { appState, elements } from './state';
 import { scrollToBottom } from './stream';
 
@@ -514,7 +515,7 @@ export function initActivityPulse(): void {
 
     clearIdleMessageTimer();
     const nextStep = state.iteration + 1;
-    setStatusText(`Planning step ${nextStep} with ${info.model}.`);
+    setStatusText(`Planning step ${nextStep} with ${getModelLabel(info.model)}.`);
   });
 
   window.api.onToolLoopComplete(() => {

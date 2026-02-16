@@ -217,6 +217,7 @@ function getStoreEncryptionKey(): string {
 
 export const store = new Store<ClawdiaStoreSchema>({
   encryptionKey: getStoreEncryptionKey(),
+  clearInvalidConfig: true,
   defaults: {
     schemaVersion: 0,
     anthropicApiKey: '',

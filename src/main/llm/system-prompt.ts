@@ -200,7 +200,7 @@ For trigger_config: use standard 5-field cron expressions:
 
 For execution_prompt: write complete instructions as if writing a message to yourself. Include all context needed for autonomous execution.
 
-For model selection: use "claude-haiku-4-5-20251001" for simple tasks (lookups, threshold checks). Use "claude-sonnet-4-5-20250929" for browser navigation or complex reasoning.
+For model selection: use "claude-haiku-4-5-20251001" for simple tasks (lookups, threshold checks), "claude-sonnet-4-5-20250929" for most browser/navigation work, and "claude-opus-4-6" for the largest multi-step tasks requiring long context and heavy reasoning.
 
 TASK MANAGEMENT RULES:
 - "show my tasks" / "what tasks do I have" / "list tasks" → use task_list

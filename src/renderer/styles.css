@@ -53,6 +53,14 @@ body {
   overflow: hidden;
 }
 
+html,
+body {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+  overscroll-behavior-x: none;
+}
+
 /* ============================================================================
    LAYOUT
    ============================================================================ */
@@ -60,6 +68,7 @@ body {
 .container {
   display: flex;
   height: 100vh;
+  max-width: 100%;
   overflow: hidden;
 }
 
@@ -67,6 +76,7 @@ body {
   display: flex;
   flex: 1;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   height: 100%;
 }
@@ -575,6 +585,7 @@ body {
   display: flex;
   flex-direction: column;
   width: 100%;
+  max-width: 100%;
   margin: 0;
   position: relative;
   overflow: hidden;
@@ -594,10 +605,12 @@ body {
   font-size: 17px;
   line-height: 1.6;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 15px;
   width: 100%;
+  max-width: 100%;
   min-height: 0;
 }
 

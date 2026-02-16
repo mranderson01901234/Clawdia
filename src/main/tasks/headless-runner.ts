@@ -15,7 +15,7 @@ import { ApprovalDecision, ApprovalRequest } from '../../shared/autonomy';
 
 const log = createLogger('headless-runner');
 
-const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes for large scheduled tasks
 
 const LOGIN_DETECTION_INSTRUCTION = `[System] AUTHENTICATION SAFETY: If you navigate to a website and see a login page, sign-in form, or authentication prompt instead of the expected content, do NOT attempt to enter credentials or interact with the login form. Instead, report that the site requires authentication and the user needs to log into this site in the Clawdia desktop browser first. Mention the specific site URL so the user knows which site to log into.\n\n`;
 

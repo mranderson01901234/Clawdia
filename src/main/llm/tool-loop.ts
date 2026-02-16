@@ -20,7 +20,7 @@ import {
 } from '../../shared/types';
 import { IPC, IPC_EVENTS } from '../../shared/ipc-channels';
 import { buildSystemPrompt, getStaticPrompt, getDynamicPrompt, type PromptTier } from './system-prompt';
-import { getModelLabel, getModelConfig } from '../../shared/models';
+import { getModelLabel, getModelConfig, getModelLimits, type ModelLimits } from '../../shared/models';
 import { BROWSER_TOOL_DEFINITIONS, executeTool as executeBrowserTool } from '../browser/tools';
 import { LOCAL_TOOL_DEFINITIONS, executeLocalTool, type LocalToolExecutionContext } from '../local/tools';
 import { generateSynthesisThought, generateThought } from './thought-generator';
@@ -68,8 +68,12 @@ import { getCapabilityPlatformFlags } from '../capabilities/feature-flags';
 
 const log = createLogger('tool-loop');
 
-const MAX_TOOL_CALLS = 150;
-const MAX_TOOL_ITERATIONS = 150;
+// Legacy hardcoded constants — still used as absolute ceilings.
+// Per-model limits from getModelLimits() are applied at runtime and will
+// be lower than these for Haiku / Sonnet.  Opus keeps the original values.
+const MAX_TOOL_CALLS_CEILING = 80;
+const MAX_TOOL_ITERATIONS_CEILING = 60;
+const MAX_TOOL_LOOP_WALL_MS = 20 * 60 * 1000; // 20 minutes hard ceiling per run
 
 /**
  * Detect when the model falsely claims it lacks capabilities it actually has.
@@ -82,15 +86,17 @@ import { store } from '../store';
 // Dynamically reads from ConversationManager so runtime changes apply everywhere
 const getMaxHistoryMessages = () => ConversationManager.getMaxPersistedMessages();
 const MAX_FINAL_RESPONSE_CONTINUATIONS = 3;
-const MAX_TOOL_RESULT_IN_HISTORY = 2000; // chars — roughly 500 tokens; retains enough context for synthesis
-const MAX_TOOL_RESULT_CHARS = 30_000; // hard cap on any single tool result before it enters conversation
-const KEEP_FULL_TOOL_RESULTS = 4; // keep last N tool_result messages uncompressed (was 1 — too aggressive for research tasks)
+const MAX_TOOL_RESULT_IN_HISTORY = 3000; // chars — retain more context for long tasks
+const MAX_TOOL_RESULT_CHARS = 25_000; // hard cap on any single tool result before it enters conversation
+// KEEP_FULL_TOOL_RESULTS removed — now derived from ModelLimits per run.
+// See compressOldToolResults() which accepts the value as a parameter.
 const LOCAL_TOOL_NAMES = new Set(LOCAL_TOOL_DEFINITIONS.map((tool) => tool.name));
 import { VAULT_TOOL_DEFINITIONS, executeVaultTool } from '../vault/tools';
 import { TASK_TOOL_DEFINITIONS, executeTaskTool } from '../tasks/task-tools';
 import { ARCHIVE_TOOL_DEFINITIONS, executeArchiveTool } from '../archive/tools';
+import { DEEP_RESEARCH_TOOL_DEFINITION, executeDeepResearch } from './agents/research-agent';
 
-const ALL_TOOLS = [...BROWSER_TOOL_DEFINITIONS, ...LOCAL_TOOL_DEFINITIONS, SEQUENTIAL_THINKING_TOOL_DEFINITION, ...VAULT_TOOL_DEFINITIONS, ...TASK_TOOL_DEFINITIONS, ...ARCHIVE_TOOL_DEFINITIONS];
+const ALL_TOOLS = [...BROWSER_TOOL_DEFINITIONS, ...LOCAL_TOOL_DEFINITIONS, SEQUENTIAL_THINKING_TOOL_DEFINITION, ...VAULT_TOOL_DEFINITIONS, ...TASK_TOOL_DEFINITIONS, ...ARCHIVE_TOOL_DEFINITIONS, DEEP_RESEARCH_TOOL_DEFINITION];
 const VAULT_TOOL_NAMES = new Set(VAULT_TOOL_DEFINITIONS.map(t => t.name));
 const TASK_TOOL_NAMES = new Set(TASK_TOOL_DEFINITIONS.map(t => t.name));
 const ARCHIVE_TOOL_NAMES = new Set(ARCHIVE_TOOL_DEFINITIONS.map(t => t.name));
@@ -266,6 +272,13 @@ async function executeTool_deprecated(
 
   if (ARCHIVE_TOOL_NAMES.has(name)) {
     return executeArchiveTool(name, input);
+  }
+
+  if (name === 'deep_research') {
+    // deep_research is a long-running sub-agent — emitter is threaded in
+    // via ToolLoop.runToolTask() for progress events. When called from the
+    // standalone executeTool path (headless, speculative), run without emitter.
+    return executeDeepResearch(input as any);
   }
 
   if (LOCAL_TOOL_NAMES.has(name)) {
@@ -526,7 +539,8 @@ function parseImageResult(
 /**
  * Truncate a tool result string for storage in conversation history.
  * The LLM already saw the full result in the current iteration;
- * subsequent API calls only need a summary.
+ * subsequent API calls only need a summary. Kept tight (~375 tokens)
+ * to prevent context bloat on Opus which lacks compaction.
  */
 function truncateForHistory(result: string): string {
   if (result.length <= MAX_TOOL_RESULT_IN_HISTORY) return result;
@@ -549,7 +563,7 @@ function truncateForHistory(result: string): string {
 // WeakSet to track messages already compressed — avoids re-parsing JSON on every iteration
 const compressedMessages = new WeakSet<Message>();
 
-function compressOldToolResults(messages: Message[]): void {
+function compressOldToolResults(messages: Message[], keepFull: number = 4): void {
   // Walk backwards to find tool_result messages (stored as JSON arrays)
   let toolResultCount = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -576,7 +590,7 @@ function compressOldToolResults(messages: Message[]): void {
     if (!hasToolResult) continue;
 
     toolResultCount++;
-    if (toolResultCount <= KEEP_FULL_TOOL_RESULTS) continue;
+    if (toolResultCount <= keepFull) continue;
 
     // Truncate tool result content in this message.
     // For image results (content is an array), strip the image and keep only text.
@@ -612,6 +626,173 @@ function compressOldToolResults(messages: Message[]): void {
       // Mark as checked even if no changes needed — skip JSON.parse next time
       compressedMessages.add(msg);
     }
+  }
+
+  // ---- PHASE 2: Compress old tool_use INPUTS (assistant messages) ----
+  // File writes, shell commands, etc. embed full file contents in tool_use input.
+  // After the tool completes, the LLM doesn't need the full input — just a summary.
+  // This is the #1 source of context bloat for multi-file write tasks.
+  const TOOL_USE_INPUT_MAX = 1500; // chars to keep from old tool_use inputs
+  const BULKY_TOOLS = new Set(['file_write', 'file_edit', 'shell_exec', 'create_document']);
+  let toolUseCount = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role !== 'assistant') continue;
+    if (compressedMessages.has(msg)) {
+      toolUseCount++;
+      continue;
+    }
+
+    let parsed: unknown[];
+    try {
+      parsed = JSON.parse(msg.content);
+    } catch {
+      // Assistant messages might be plain text (final responses)
+      continue;
+    }
+    if (!Array.isArray(parsed)) continue;
+
+    const hasToolUse = parsed.some((block: any) => block?.type === 'tool_use');
+    if (!hasToolUse) continue;
+
+    toolUseCount++;
+    // Keep the last N tool_use messages at full size too (model-tier aware)
+    if (toolUseCount <= keepFull) continue;
+
+    let changed = false;
+    const compressed = parsed.map((block: any) => {
+      if (block?.type !== 'tool_use') return block;
+      if (!BULKY_TOOLS.has(block.name)) return block;
+
+      const input = block.input;
+      if (!input || typeof input !== 'object') return block;
+
+      // Compress file_write: keep path + mode, replace content with byte count summary.
+      // After a file is written, the conversation only needs to know WHAT was written WHERE,
+      // not the full content. This is the #1 cause of context bloat in multi-file sessions.
+      if (block.name === 'file_write' && typeof input.content === 'string' && input.content.length > 200) {
+        changed = true;
+        const lineCount = (input.content.match(/\n/g) || []).length + 1;
+        return {
+          ...block,
+          input: {
+            path: input.path,
+            mode: input.mode,
+            content: `[written: ${input.content.length} chars, ~${lineCount} lines]`,
+          },
+        };
+      }
+
+      // Compress file_edit: keep path, aggressive truncate old/new strings
+      if (block.name === 'file_edit') {
+        let editChanged = false;
+        const newInput = { ...input };
+        if (typeof input.old_string === 'string' && input.old_string.length > 200) {
+          newInput.old_string = input.old_string.slice(0, 100) + `\n[... ${input.old_string.length} chars total]`;
+          editChanged = true;
+        }
+        if (typeof input.new_string === 'string' && input.new_string.length > 200) {
+          newInput.new_string = input.new_string.slice(0, 100) + `\n[... ${input.new_string.length} chars total]`;
+          editChanged = true;
+        }
+        if (editChanged) {
+          changed = true;
+          return { ...block, input: newInput };
+        }
+      }
+
+      // Compress shell_exec: truncate long commands
+      if (block.name === 'shell_exec' && typeof input.command === 'string' && input.command.length > TOOL_USE_INPUT_MAX) {
+        changed = true;
+        return {
+          ...block,
+          input: {
+            ...input,
+            command: input.command.slice(0, TOOL_USE_INPUT_MAX) + `\n[... truncated ...]`,
+          },
+        };
+      }
+
+      // Compress create_document: keep filename/format, replace content with summary
+      if (block.name === 'create_document' && typeof input.content === 'string' && input.content.length > 200) {
+        changed = true;
+        return {
+          ...block,
+          input: {
+            filename: input.filename,
+            format: input.format,
+            title: input.title,
+            content: `[document created: ${input.content.length} chars]`,
+          },
+        };
+      }
+
+      return block;
+    });
+
+    if (changed) {
+      const newMsg = { ...msg, content: JSON.stringify(compressed) };
+      messages[i] = newMsg;
+      compressedMessages.add(newMsg);
+    } else {
+      compressedMessages.add(msg);
+    }
+  }
+}
+
+/**
+ * Emergency compression — when context exceeds ~80K tokens, aggressively
+ * truncate ALL tool results and tool_use inputs except the very last message.
+ * This is a safety valve to prevent API timeouts on Opus.
+ */
+function emergencyCompressMessages(messages: Message[]): void {
+  const EMERGENCY_MAX = 800; // chars per tool result/input — very aggressive
+  let compressed = 0;
+
+  for (let i = 0; i < messages.length - 1; i++) {
+    const msg = messages[i];
+    if (typeof msg.content !== 'string' || msg.content.length <= EMERGENCY_MAX) continue;
+
+    let parsed: unknown[];
+    try { parsed = JSON.parse(msg.content); } catch { continue; }
+    if (!Array.isArray(parsed)) continue;
+
+    let changed = false;
+    const newBlocks = parsed.map((block: any) => {
+      if (block?.type === 'tool_result' && typeof block.content === 'string' && block.content.length > EMERGENCY_MAX) {
+        changed = true;
+        compressed++;
+        return { ...block, content: block.content.slice(0, EMERGENCY_MAX) + '\n[... emergency truncated ...]' };
+      }
+      if (block?.type === 'tool_use' && block.input) {
+        const inputStr = JSON.stringify(block.input);
+        if (inputStr.length > EMERGENCY_MAX * 2) {
+          changed = true;
+          compressed++;
+          // Keep tool name and a summary of the input
+          const summary: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(block.input as Record<string, unknown>)) {
+            if (typeof v === 'string' && v.length > 200) {
+              summary[k] = v.slice(0, 200) + `... [${v.length} chars truncated]`;
+            } else {
+              summary[k] = v;
+            }
+          }
+          return { ...block, input: summary };
+        }
+      }
+      return block;
+    });
+
+    if (changed) {
+      messages[i] = { ...msg, content: JSON.stringify(newBlocks) };
+      compressedMessages.add(messages[i]);
+    }
+  }
+
+  if (compressed > 0) {
+    const log = createLogger('tool-loop');
+    log.info(`[EMERGENCY] Compressed ${compressed} blocks to prevent context overflow`);
   }
 }
 
@@ -651,6 +832,10 @@ async function executeTool(
 
   if (ARCHIVE_TOOL_NAMES.has(name)) {
     return executeArchiveTool(name, input);
+  }
+
+  if (name === 'deep_research') {
+    return executeDeepResearch(input as any);
   }
 
   if (LOCAL_TOOL_NAMES.has(name)) {
@@ -808,9 +993,14 @@ export class ToolLoop {
     navigation: PrefetchNavigationEntry | null;
   } = { files: new Map(), navigation: null };
 
+  /** Model-aware runtime limits (populated at start of run()). */
+  private limits: ModelLimits;
+
   constructor(emitter: ToolLoopEmitter, client: AnthropicClient) {
     this.emitter = emitter;
     this.client = client;
+    // Pre-populate with defaults; refreshed in run() with actual model ID.
+    this.limits = getModelLimits(client.getModel());
   }
 
   /**
@@ -837,6 +1027,7 @@ export class ToolLoop {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatCycleIndex = 0;
+    const label = this.limits.thinkingLabel; // e.g. "Processing", "Analyzing", "Deep analysis"
     this.heartbeatTimer = setInterval(() => {
       if (this.aborted || this.emitter.isDestroyed()) {
         this.stopHeartbeat();
@@ -844,10 +1035,10 @@ export class ToolLoop {
       }
       const elapsedSec = Math.round((performance.now() - this.runStartedAt) / 1000);
       const apiMessages = [
-        'Thinking...',
-        'Analyzing...',
-        'Working through this...',
-        'Processing...',
+        `${label}...`,
+        `${label} — working through this...`,
+        `${label} — still going...`,
+        `${label}...`,
       ];
       const toolMessages = [
         'Running tools...',
@@ -871,7 +1062,7 @@ export class ToolLoop {
       const suffix = elapsedSec > 10 ? ` (${elapsedSec}s)` : '';
       this.emitThinking(base + suffix);
       this.heartbeatCycleIndex++;
-    }, 12_000);
+    }, this.limits.heartbeatIntervalMs);
   }
 
   private stopHeartbeat(): void {
@@ -907,6 +1098,10 @@ export class ToolLoop {
     }
     this.thinkingState.reset(); // Fresh per-instance thinking state
     resetSequentialThinking(); // Also reset legacy global state for interactive loops
+    // Refresh model limits at start of every run (model may have changed since construction)
+    this.limits = getModelLimits(this.client.getModel());
+    log.info(`[ModelLimits] ${this.client.getModel()}: maxOutput=${this.limits.maxOutputTokens} histBudget=${this.limits.historyTokenBudget} ttfb=${this.limits.ttfbTimeoutMs}ms heartbeat=${this.limits.heartbeatIntervalMs}ms maxTools=${this.limits.maxToolCalls} maxIter=${this.limits.maxToolIterations} keepFull=${this.limits.keepFullToolResults}`);
+
     this.emitThinking(generateSynthesisThought(0));
     this.currentPhase = 'api-calling';
     this.startHeartbeat();
@@ -943,7 +1138,7 @@ export class ToolLoop {
     const messages = this.trimHistory(history);
 
     // Compress old tool results in history BEFORE first API call
-    compressOldToolResults(messages);
+    compressOldToolResults(messages, this.limits.keepFullToolResults);
 
     // Prepend document text to the user message so the LLM sees document content
     let augmentedMessage = userMessage;
@@ -1105,7 +1300,6 @@ export class ToolLoop {
       messages.push(makeMessage('user',
         '[System] IMPORTANT: The user is requesting a persistent/recurring task. You MUST call the task_create tool right now. Do NOT describe what you would do — call the tool immediately.'
       ));
-      messages.push(makeMessage('assistant', 'I\'ll create that task for you now.'));
     }
 
     const searchHistory: SearchEntry[] = [];
@@ -1117,11 +1311,22 @@ export class ToolLoop {
     /** Track all tool names used across iterations for strategy cache. */
     const allToolNamesUsed: string[] = [];
 
-    let maxIterations = MAX_TOOL_ITERATIONS;
+    const MAX_TOOL_CALLS = this.limits.maxToolCalls;
+    let maxIterations = this.limits.maxToolIterations;
     for (let iteration = 0; iteration < maxIterations; iteration++) {
       if (this.aborted) {
         this.emitThinking('');
         return '[Stopped]';
+      }
+      if (performance.now() - totalStart > MAX_TOOL_LOOP_WALL_MS) {
+        log.warn(`Tool loop exceeded wall-time ceiling (${MAX_TOOL_LOOP_WALL_MS}ms) — forcing final response`);
+        const text = await this.forceFinalResponseAtToolLimit(messages, systemPrompt, systemDynamic);
+        this.stopHeartbeat();
+        this.emitThinking('');
+        this.emitToolActivitySummary(text);
+        const totalMs = performance.now() - totalStart;
+        this.emitToolLoopComplete(toolCallCount, totalMs, toolFailures);
+        return text;
       }
 
       // Check if the browser session was externally invalidated (tab closed, CDP died, etc.)
@@ -1239,20 +1444,43 @@ export class ToolLoop {
         this.handleStreamChunk(chunk, interceptor);
       };
 
-      // Compress old tool results before sending — keeps last 2 at full size,
-      // truncates everything older to ~2000 chars. Saves 50-70% input tokens on later iterations.
-      compressOldToolResults(messages);
+      // Compress old tool results before sending — keeps last N at full size (model-tier aware),
+      // truncates everything older to ~1500 chars. Saves 50-70% input tokens on later iterations.
+      compressOldToolResults(messages, this.limits.keepFullToolResults);
+
+      // Context size check — estimate chars, warn if huge, emergency compress if needed
+      // Thresholds are model-tier aware: Haiku triggers much earlier than Opus.
+      const estimatedChars = messages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
+      const estimatedTokens = Math.ceil(estimatedChars / 4); // rough char-to-token ratio
+      if (estimatedTokens > this.limits.emergencyCompressionThreshold) {
+        log.warn(`[CONTEXT] Estimated ${estimatedTokens} tokens (limit ${this.limits.emergencyCompressionThreshold}) — emergency compression`);
+        emergencyCompressMessages(messages);
+      } else if (estimatedTokens > this.limits.compressionWarningThreshold) {
+        log.warn(`[CONTEXT] Estimated ${estimatedTokens} tokens (warn ${this.limits.compressionWarningThreshold}) — approaching limit`);
+      }
 
       // First pass keeps a full budget for quality; intermediate tool loops stay small for speed.
       const maxTokens = this.getMaxTokens(tools.length > 0, toolCallCount);
       this.currentPhase = 'api-calling';
       this.abortController = new AbortController();
       const apiStart = performance.now();
+
+      // Heartbeat — emit a thinking indicator every 5s while waiting for API response.
+      // This prevents the UI from looking frozen during long Opus thinking time.
+      let heartbeatCount = 0;
+      const heartbeat = setInterval(() => {
+        heartbeatCount++;
+        if (!this.emitter.isDestroyed()) {
+          const elapsed = Math.round((performance.now() - apiStart) / 1000);
+          this.emitThinking(`Thinking... (${elapsed}s)`);
+        }
+      }, 5_000);
+
       let response;
       try {
         // Enable compaction and context editing for models that support them
         const currentModelConfig = getModelConfig(this.client.getModel());
-        const allowContextManagement = Boolean(currentModelConfig?.supportsCompaction && currentModelConfig?.tier !== 'opus');
+        const allowContextManagement = Boolean(currentModelConfig?.supportsCompaction);
         response = await this.client.chat(messages, tools, systemPrompt, onText, {
           maxTokens,
           signal: this.abortController.signal,
@@ -1285,6 +1513,7 @@ export class ToolLoop {
           },
         });
       } catch (err: any) {
+        clearInterval(heartbeat);
         // AbortError from AbortController — user cancelled
         if (err?.name === 'AbortError' || err?.name === 'APIUserAbortError' || this.aborted) {
           log.info('API call aborted by user');
@@ -1294,6 +1523,7 @@ export class ToolLoop {
         }
         throw err;
       }
+      clearInterval(heartbeat);
       const apiDurationMs = performance.now() - apiStart;
       const { inputTokens: rIn, outputTokens: rOut, cacheReadInputTokens: cRead, cacheCreationInputTokens: cWrite } = response.usage;
       llmStatsByIteration.push({
@@ -1352,8 +1582,42 @@ export class ToolLoop {
         return '[Stopped]';
       }
 
-      const toolCalls = this.extractToolCalls(response);
+      let toolCalls = this.extractToolCalls(response);
       const responseText = this.extractText(response).trim();
+
+      // Handle truncated tool calls — when max_tokens cuts off a file_write/create_document
+      // mid-generation, the client recovers the partial JSON and flags it with _truncated.
+      // Instead of executing a broken write, return an error asking the model to retry
+      // with the content split into smaller chunks or to continue from where it left off.
+      if (toolCalls.length > 0 && response.stopReason === 'max_tokens') {
+        const truncatedCalls = toolCalls.filter((tc: any) => {
+          // Check the original content block for _truncated flag
+          const block = response.content?.find((b: any) => b.type === 'tool_use' && b.id === tc.id);
+          return block && (block as any)._truncated;
+        });
+        if (truncatedCalls.length > 0) {
+          const names = truncatedCalls.map((tc: any) => tc.name).join(', ');
+          log.warn(`[MaxTokens] ${truncatedCalls.length} tool call(s) truncated: ${names} — asking model to retry`);
+          // Remove truncated calls — don't execute partial file writes
+          const truncatedIds = new Set(truncatedCalls.map((tc: any) => tc.id));
+          toolCalls = toolCalls.filter((tc: any) => !truncatedIds.has(tc.id));
+          // If all calls were truncated, push the assistant message + error and continue
+          const assistantContent = response.content && response.content.length > 0
+            ? response.content
+            : [{ type: 'text', text: responseText || '' }];
+          messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
+          // Add tool_result errors for truncated calls so the API accepts the follow-up
+          const errorResults = truncatedCalls.map((tc: any) => ({
+            type: 'tool_result',
+            tool_use_id: tc.id,
+            content: `[Error] This tool call was truncated by max_tokens — the content was cut off mid-generation. Write ONE file at a time. If a single file is very large (300+ lines), split it into 2 file_write calls: first write the top half, then append or write the bottom half.`,
+            is_error: true,
+          }));
+          messages.push(makeMessage('user', JSON.stringify(errorResults)));
+          continue; // retry the iteration
+        }
+      }
+
       log.debug(`iteration=${iteration}, toolCalls=${toolCalls.length}, streamedText=${streamedFullText.length}, mode=${interceptor.mode}, docOpen=${interceptor.documentOpen}`);
 
       // Diagnostic: detect when the LLM skips deliberation on assessment-type requests
@@ -1396,12 +1660,12 @@ export class ToolLoop {
         // Common with smaller models like Haiku that ignore system prompt instructions.
         // Only retry once (iteration < 2) and only when tools were provided.
         if (
-          iteration < 2 &&
+          iteration < this.limits.capabilityDenialMaxIteration &&
           tools.length > 0 &&
           responseText &&
           CAPABILITY_DENIAL_RE.test(responseText)
         ) {
-          log.warn(`[CapabilityDenial] Model falsely claimed it cannot do something — forcing retry (iteration=${iteration})`);
+          log.warn(`[CapabilityDenial] Model falsely claimed it cannot do something — forcing retry (iteration=${iteration}, maxRetry=${this.limits.capabilityDenialMaxIteration})`);
           const assistantContent = response.content && response.content.length > 0
             ? response.content
             : [{ type: 'text', text: responseText }];
@@ -1554,7 +1818,7 @@ export class ToolLoop {
       // Execute all tool calls concurrently
       // Exclude sequential_thinking from the tool call counter — it's a reasoning
       // scratchpad with zero side effects and shouldn't eat into MAX_TOOL_CALLS.
-      const countableTools = execTasks.filter(t => t.toolCall.name !== 'sequential_thinking').length;
+      const countableTools = execTasks.filter(t => t.toolCall.name !== 'sequential_thinking' && t.toolCall.name !== 'deep_research').length;
       toolCallCount += countableTools;
       // Track tool names for strategy cache
       for (const t of execTasks) {
@@ -2065,6 +2329,11 @@ export class ToolLoop {
         return await earlyStarted;
       }
 
+      // deep_research is a sub-agent that needs the emitter for progress events
+      if (toolCall.name === 'deep_research') {
+        return await executeDeepResearch(toolCall.input as any, this.emitter);
+      }
+
       const executionPage = hybridPage ?? this._isolatedPage;
       return await executeTool(toolCall.name, toolCall.input, localCtx, executionPage, this.thinkingState);
     };
@@ -2285,18 +2554,20 @@ export class ToolLoop {
   }
 
   private getMaxTokens(isToolLoopIteration: boolean, toolCallCount: number): number {
-    // First iteration (iteration 0) always gets full budget — could be a final
-    // response with no tools, or a long first tool plan.
-    // Intermediate iterations (tool loops) get a reduced budget — the model just
-    // needs to emit tool_use blocks (~100-300 tokens). Smaller max_tokens means
-    // faster inference because the model stops planning for 4096 output tokens.
-    // Final response after tools: full budget restored (isToolLoopIteration=false).
-    if (!isToolLoopIteration) return 8192;
-    if (toolCallCount === 0) return 8192; // first call — could be direct response
-    // Document creation needs a large budget — the entire doc content goes into
-    // the tool_use JSON input. Give full budget when document generation is active.
-    if (this.documentProgressEnabled) return 8192;
-    return 4096; // intermediate: tool_use + text preamble — 1536 was causing truncation
+    // Respect the model's actual output ceiling.  Haiku 3 = 4096, Haiku 3.5 = 8192,
+    // Sonnet/Haiku 4.5 = 64K, Opus 4 = 32K, Opus 4.5/4.6 = 64-128K.
+    // Requesting more than the model supports can cause silent API capping or errors.
+    //
+    // CRITICAL: file_write / create_document tool calls embed entire file contents
+    // in the tool_use JSON.  A 200-line TS file ≈ 4-8K tokens.  We want a generous
+    // budget, but clamped to what the model can actually produce.
+    const modelMax = this.limits.maxOutputTokens;
+    // Target budget: 32768 for large models, but never exceed model cap.
+    const budget = Math.min(32_768, modelMax);
+    if (!isToolLoopIteration) return budget;
+    if (toolCallCount === 0) return budget; // first call — could be direct response
+    if (this.documentProgressEnabled) return budget;
+    return budget;
   }
 
   private startEarlyToolExecution(toolCall: ToolCall): Promise<string> {
@@ -2744,11 +3015,12 @@ export class ToolLoop {
   }
 
   /**
-   * Trim history to stay under 5000 tokens.
+   * Trim history to stay under a model-aware token budget.
+   * Haiku: 5K tokens, Sonnet: 10K, Opus: 20K.
    * Uses ~4 chars per token approximation.
    */
   private trimHistory(messages: Message[]): Message[] {
-    const MAX_HISTORY_TOKENS = 5000;
+    const MAX_HISTORY_TOKENS = this.limits.historyTokenBudget;
     const CHARS_PER_TOKEN = 4;
     const maxChars = MAX_HISTORY_TOKENS * CHARS_PER_TOKEN;
 
@@ -2785,7 +3057,7 @@ export class ToolLoop {
     );
     this.abortController = new AbortController();
     const finalResponse = await this.client.chat(messages, [], systemPrompt, undefined, {
-      maxTokens: 4096,
+      maxTokens: this.limits.forceFinalMaxTokens,
       signal: this.abortController.signal,
       dynamicSystemPrompt: dynamicPrompt,
     });
@@ -2817,7 +3089,7 @@ export class ToolLoop {
       // Send the prompt to the renderer
       this.emitter.send(IPC_EVENTS.CHAT_TOOL_LIMIT_REACHED, {
         toolCallCount,
-        maxToolCalls: MAX_TOOL_CALLS,
+        maxToolCalls: this.limits.maxToolCalls,
       });
 
       // Listen for the user's response

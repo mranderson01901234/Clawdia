@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { Message } from '../../shared/types';
-import { DEFAULT_MODEL, getModelConfig } from '../../shared/models';
+import { DEFAULT_MODEL, getModelConfig, getModelLimits } from '../../shared/models';
 import { RateLimiter } from '../rate-limiter';
 import { usageTracker } from '../usage-tracker';
 import { createLogger } from '../logger';
@@ -14,6 +14,7 @@ const log = createLogger('llm-client');
 const MAX_RETRIES = 3;
 const INITIAL_BACKOFF_MS = 2_000;
 const MAX_BACKOFF_MS = 30_000;
+const ENABLE_CONTEXT_MANAGEMENT = false; // Anthropic currently rejects this field for our active API/model path
 
 function isRetryableError(err: unknown): boolean {
   if (err && typeof err === 'object') {
@@ -24,6 +25,16 @@ function isRetryableError(err: unknown): boolean {
     if (status === 429) return true;
   }
   return false;
+}
+
+function isContextManagementUnsupportedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as any).status ?? (err as any).statusCode;
+  const msg =
+    (err as any).error?.message ||
+    (err as any).message ||
+    '';
+  return status === 400 && typeof msg === 'string' && msg.toLowerCase().includes('context_management');
 }
 
 function getRetryDelay(attempt: number, err: unknown): number {
@@ -96,6 +107,59 @@ export function computeCacheMetrics(
 }
 
 // ============================================================================
+// JSON REPAIR — recovers partial JSON truncated by max_tokens
+// ============================================================================
+
+/**
+ * Attempt to repair partial JSON by closing unclosed strings, arrays, and objects.
+ * This handles the common case where max_tokens cuts off a file_write tool call
+ * mid-content. The content will be truncated but the JSON will be parseable.
+ */
+function repairPartialJson(partial: string): string {
+  let s = partial.trimEnd();
+
+  // If we're inside an unclosed string, close it
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\') { escaped = true; continue; }
+    if (ch === '"') { inString = !inString; }
+  }
+  if (inString) {
+    // Remove trailing incomplete escape sequence if any
+    if (s.endsWith('\\')) s = s.slice(0, -1);
+    s += '"';
+  }
+
+  // Close unclosed brackets/braces
+  const stack: string[] = [];
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\') { escaped = true; continue; }
+    if (ch === '"') { inString = !inString; continue; }
+    if (inString) continue;
+    if (ch === '{') stack.push('}');
+    else if (ch === '[') stack.push(']');
+    else if (ch === '}' || ch === ']') stack.pop();
+  }
+
+  // Remove trailing comma before closing
+  s = s.replace(/,\s*$/, '');
+
+  // Close all open structures
+  while (stack.length > 0) {
+    s += stack.pop();
+  }
+
+  return s;
+}
+
+// ============================================================================
 // TYPES
 // ============================================================================
 
@@ -138,9 +202,11 @@ export interface LLMResponse {
 export class AnthropicClient {
   private client: Anthropic;
   private model: string;
+  /** Runtime compatibility switch: some API/model combos reject context_management. */
+  private contextManagementEnabled = true;
 
   constructor(apiKey: string, model?: string) {
-    this.client = new Anthropic({ apiKey });
+    this.client = new Anthropic({ apiKey, timeout: 600_000 /* 10 min — Opus needs room for large generations */ });
     this.model = model ?? DEFAULT_MODEL;
   }
 
@@ -227,9 +293,10 @@ export class AnthropicClient {
     const betas: string[] = [];
     const contextEdits: any[] = [];
 
-    const allowContextManagement = Boolean(modelConfig?.supportsCompaction && modelConfig?.tier !== 'opus');
+    const allowCompaction = Boolean(ENABLE_CONTEXT_MANAGEMENT && modelConfig?.supportsCompaction);
+    const allowContextEditing = Boolean(ENABLE_CONTEXT_MANAGEMENT && modelConfig?.supportsCompaction && modelConfig?.tier !== 'opus');
 
-    if (options?.enableCompaction && allowContextManagement) {
+    if (options?.enableCompaction && allowCompaction) {
       betas.push('compact-2026-01-12');
       contextEdits.push({
         type: 'compact_20260112',
@@ -238,7 +305,7 @@ export class AnthropicClient {
       });
     }
 
-    if (options?.enableContextEditing && allowContextManagement) {
+    if (options?.enableContextEditing && allowContextEditing) {
       betas.push('context-management-2025-06-27');
       contextEdits.push({ type: 'clear_tool_uses_20250919' });
     }
@@ -259,13 +326,9 @@ export class AnthropicClient {
     if (betas.length > 0) {
       createParams.betas = betas;
     }
-    if (contextEdits.length > 0) {
+    if (ENABLE_CONTEXT_MANAGEMENT && contextEdits.length > 0 && this.contextManagementEnabled) {
       createParams.context_management = { edits: contextEdits };
     }
-    if (modelConfig?.tier === 'opus') {
-      delete createParams.context_management;
-    }
-
     // Retry loop for transient errors (529 overloaded, 5xx, 429 rate-limited)
     let lastError: unknown;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -276,9 +339,31 @@ export class AnthropicClient {
         await sleep(delay, options?.signal);
       }
 
+      // TTFB watchdog — if no stream events arrive within the model's timeout, abort.
+      // Haiku: 30s, Sonnet: 90s, Opus: 300s (5 min — extended thinking).
+      const TTFB_TIMEOUT_MS = getModelLimits(requestModel).ttfbTimeoutMs;
+      let ttfbTimer: ReturnType<typeof setTimeout> | null = null;
+      const ttfbAbort = new AbortController();
+      const originalSignal = options?.signal;
+      const resetTtfbTimer = () => {
+        if (ttfbTimer) clearTimeout(ttfbTimer);
+        ttfbTimer = setTimeout(() => {
+          log.warn(`[TTFB] No stream events for ${TTFB_TIMEOUT_MS}ms — aborting stuck request`);
+          ttfbAbort.abort();
+        }, TTFB_TIMEOUT_MS);
+      };
+      const onExternalAbort = () => ttfbAbort.abort();
+
       try {
+        if (originalSignal) {
+          if (originalSignal.aborted) {
+            ttfbAbort.abort(originalSignal.reason);
+          } else {
+            originalSignal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+        }
         const response = await (this.client.messages.create as any)(createParams, {
-          signal: options?.signal,
+          signal: ttfbAbort.signal,
         }) as AsyncIterable<any>;
 
         // Accumulate streamed response
@@ -292,7 +377,11 @@ export class AnthropicClient {
         let cacheCreationInputTokens = 0;
         let stopReason: LLMResponse['stopReason'] = 'end_turn';
 
+        resetTtfbTimer(); // Start the clock
+
+        try {
         for await (const event of response) {
+          resetTtfbTimer(); // Got an event — reset watchdog
           switch (event.type) {
             case 'message_start':
               inputTokens = event.message.usage?.input_tokens || 0;
@@ -361,6 +450,46 @@ export class AnthropicClient {
               break;
           }
         }
+        } finally {
+          // Clean up TTFB watchdog
+          if (ttfbTimer) clearTimeout(ttfbTimer);
+          if (originalSignal) {
+            originalSignal.removeEventListener('abort', onExternalAbort);
+          }
+        }
+
+        // Recover partial tool calls truncated by max_tokens.
+        // When max_tokens is hit mid-tool_use, the stream ends without a content_block_stop
+        // for that tool. The accumulated JSON fragments would be silently lost.
+        // Attempt to parse the partial JSON and salvage the tool call.
+        if (currentToolUse && stopReason === 'max_tokens') {
+          if (currentToolJsonFragments) {
+            try {
+              // Try parsing as-is (model may have completed the JSON before cutoff)
+              currentToolUse.input = JSON.parse(currentToolJsonFragments);
+              contentBlocks.push(currentToolUse);
+              log.warn(`[MaxTokens] Recovered complete tool_use "${currentToolUse.name}" truncated by max_tokens`);
+            } catch {
+              // JSON is incomplete — try to repair it by closing open braces/brackets
+              try {
+                const repaired = repairPartialJson(currentToolJsonFragments);
+                currentToolUse.input = JSON.parse(repaired);
+                (currentToolUse as any)._truncated = true; // flag for tool-loop
+                contentBlocks.push(currentToolUse);
+                log.warn(`[MaxTokens] Recovered PARTIAL tool_use "${currentToolUse.name}" with repaired JSON (content may be truncated)`);
+              } catch {
+                log.warn(`[MaxTokens] Could not recover tool_use "${currentToolUse.name}" — JSON too incomplete. Fragments: ${currentToolJsonFragments.length} chars`);
+                // Push a marker so the tool loop knows a tool was attempted
+                contentBlocks.push({
+                  type: 'text',
+                  text: `[System: tool_use "${currentToolUse.name}" was truncated by max_tokens and could not be recovered. The model needs more output tokens.]`,
+                });
+              }
+            }
+          }
+          currentToolUse = null;
+          currentToolJsonFragments = '';
+        }
 
         // Log prompt caching metrics for observability.
         const cm = computeCacheMetrics(inputTokens, cacheReadInputTokens, cacheCreationInputTokens);
@@ -369,7 +498,7 @@ export class AnthropicClient {
         return {
           content: contentBlocks,
           stopReason,
-          model: this.model,
+          model: requestModel,
           usage: {
             inputTokens,
             outputTokens,
@@ -379,7 +508,29 @@ export class AnthropicClient {
         };
       } catch (err: unknown) {
         lastError = err;
-        // AbortError should not be retried
+        if (isContextManagementUnsupportedError(err) && this.contextManagementEnabled) {
+          this.contextManagementEnabled = false;
+          delete (createParams as any).context_management;
+          if (Array.isArray((createParams as any).betas)) {
+            (createParams as any).betas = ((createParams as any).betas as string[]).filter(
+              (b) => b !== 'compact-2026-01-12' && b !== 'context-management-2025-06-27'
+            );
+            if ((createParams as any).betas.length === 0) {
+              delete (createParams as any).betas;
+            }
+          }
+          log.warn('[ContextMgmt] API rejected context_management; disabling for this client and retrying without it');
+          continue;
+        }
+        // Distinguish TTFB abort (retryable) from user abort (not retryable)
+        if (ttfbAbort.signal.aborted && !(originalSignal?.aborted)) {
+          // TTFB timeout — treat as retryable
+          log.warn(`[TTFB] Stream stalled — will retry (attempt ${attempt + 1}/${MAX_RETRIES})`);
+          lastError = Object.assign(new Error('TTFB timeout'), { status: 529 });
+          if (attempt === MAX_RETRIES) throw lastError;
+          continue; // retry
+        }
+        // User-initiated AbortError should not be retried
         if (err instanceof Error && err.name === 'AbortError') throw err;
         if (!isRetryableError(err) || attempt === MAX_RETRIES) throw err;
         // Loop continues to next attempt
