@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Clawdia Pro — Subscribe</title>
+  <meta name="description" content="Get Clawdia Pro. Lock in $10/month early bird pricing for life.">
+  
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet">
+
+  <link rel="stylesheet" href="style.css">
+  
+  <style>
+    .pricing-hero {
+      padding: 120px 32px 80px;
+      text-align: center;
+    }
+
+    .pricing-hero h1 {
+      font-family: var(--font-sans);
+      font-size: 3rem;
+      font-weight: 800;
+      color: var(--text-primary);
+      margin-bottom: 12px;
+      letter-spacing: -0.02em;
+    }
+
+    .pricing-hero p {
+      font-size: 18px;
+      color: var(--text-secondary);
+      max-width: 600px;
+      margin: 0 auto 40px;
+      line-height: 1.7;
+    }
+
+    .pricing-card {
+      max-width: 500px;
+      margin: 0 auto;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 40px;
+      text-align: center;
+    }
+
+    .pricing-card h2 {
+      font-family: var(--font-sans);
+      font-size: 24px;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 12px;
+    }
+
+    .pricing-card .badge {
+      display: inline-block;
+      background: rgba(79, 143, 247, 0.2);
+      color: var(--accent);
+      padding: 4px 12px;
+      border-radius: 20px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 20px;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    .price-display {
+      margin-bottom: 24px;
+    }
+
+    .price-amount {
+      font-family: var(--font-sans);
+      font-size: 48px;
+      font-weight: 800;
+      color: var(--accent);
+      letter-spacing: -0.02em;
+    }
+
+    .price-period {
+      font-size: 16px;
+      color: var(--text-secondary);
+      margin-top: 4px;
+    }
+
+    .price-note {
+      font-size: 13px;
+      color: var(--text-tertiary);
+      margin-top: 8px;
+      font-style: italic;
+    }
+
+    .features-list {
+      text-align: left;
+      margin: 32px 0;
+      list-style: none;
+    }
+
+    .features-list li {
+      padding: 10px 0;
+      font-size: 15px;
+      color: var(--text-secondary);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .features-list li:last-child {
+      border-bottom: none;
+    }
+
+    .features-list li::before {
+      content: '✓';
+      color: var(--success);
+      font-weight: 700;
+      font-size: 16px;
+      flex-shrink: 0;
+    }
+
+    .checkout-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 14px 24px;
+      background: var(--accent);
+      color: white;
+      font-family: var(--font-sans);
+      font-size: 15px;
+      font-weight: 700;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.15s;
+      margin-top: 24px;
+      text-decoration: none;
+    }
+
+    .checkout-btn:hover {
+      background: var(--accent-hover);
+      color: white;
+    }
+
+    .checkout-btn:active {
+      transform: scale(0.98);
+    }
+
+    .faq-section {
+      max-width: 700px;
+      margin: 80px auto 0;
+      padding: 0 32px;
+    }
+
+    .faq-section h3 {
+      font-family: var(--font-sans);
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 24px;
+      text-align: center;
+    }
+
+    .faq-item {
+      margin-bottom: 20px;
+      padding: 16px;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .faq-item h4 {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 8px;
+      font-family: var(--font-sans);
+    }
+
+    .faq-item p {
+      font-size: 14px;
+      color: var(--text-secondary);
+      line-height: 1.6;
+      margin: 0;
+    }
+
+    .topbar {
+      background: rgba(15, 15, 15, 0.92);
+      backdrop-filter: blur(16px);
+      border-bottom: 1px solid var(--border);
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 100;
+    }
+
+    .pricing-hero {
+      padding-top: 160px;
+    }
+  </style>
+</head>
+
+<body>
+
+  <!-- Fixed Top Bar -->
+  <nav class="topbar">
+    <div class="topbar-inner">
+      <a href="index.html" class="topbar-brand">C L A W D I A</a>
+      <div class="topbar-links">
+        <a href="index.html">Home</a>
+        <a href="index.html#faq">FAQ</a>
+        <a href="https://github.com/chillysbabybackribs/Clawdia" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Pricing Hero -->
+  <section class="pricing-hero">
+    <h1>Clawdia Pro</h1>
+    <p>Early bird pricing. Lock in your rate for life. Grandfathered in subscribers stay at $10/month forever.</p>
+
+    <!-- Pricing Card -->
+    <div class="pricing-card">
+      <h2>Pro Subscription</h2>
+      <div class="badge">Early Bird Offer</div>
+
+      <div class="price-display">
+        <div class="price-amount">$10</div>
+        <div class="price-period">per month</div>
+        <div class="price-note">Locked in for life</div>
+      </div>
+
+      <ul class="features-list">
+        <li>Full browser automation</li>
+        <li>Terminal & shell access</li>
+        <li>Advanced AI agents</li>
+        <li>Priority feature requests</li>
+        <li>Email support</li>
+        <li>All Claude models</li>
+      </ul>
+
+      <a href="https://buy.stripe.com/00w3cxcusbAR2Qqalc9ws00" class="checkout-btn">Subscribe Now</a>
+    </div>
+
+    <!-- FAQ -->
+    <div class="faq-section">
+      <h3>Questions?</h3>
+      <div class="faq-item">
+        <h4>What happens after I subscribe?</h4>
+        <p>You'll get instant access to download Clawdia Pro. Your subscription renews automatically each month on the same date.</p>
+      </div>
+      <div class="faq-item">
+        <h4>Can I cancel anytime?</h4>
+        <p>Yes. Cancel your subscription at any time in your Stripe dashboard. No questions asked.</p>
+      </div>
+      <div class="faq-item">
+        <h4>Is this the full app?</h4>
+        <p>Yes. This is the complete Clawdia application. All features included. Future premium features will be locked behind your subscription.</p>
+      </div>
+      <div class="faq-item">
+        <h4>What payment methods do you accept?</h4>
+        <p>We accept all major credit cards via Stripe (Visa, Mastercard, Amex, Apple Pay, Google Pay, etc.).</p>
+      </div>
+    </div>
+  </section>
+
+</body>
+
+</html>

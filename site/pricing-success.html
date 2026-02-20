@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Welcome to Clawdia Pro</title>
+  <meta name="description" content="Your subscription is confirmed. Download Clawdia Pro now.">
+  
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet">
+
+  <link rel="stylesheet" href="style.css">
+  
+  <style>
+    .success-container {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(10, 10, 10, 0.8);
+      backdrop-filter: blur(8px);
+      z-index: 1000;
+    }
+
+    .success-modal {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 48px;
+      max-width: 600px;
+      width: 90%;
+      text-align: center;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+      animation: slideIn 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    @keyframes slideIn {
+      from {
+        opacity: 0;
+        transform: translateY(20px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .success-icon {
+      width: 60px;
+      height: 60px;
+      margin: 0 auto 20px;
+      background: rgba(79, 143, 247, 0.2);
+      border: 2px solid var(--accent);
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 32px;
+    }
+
+    .success-modal h1 {
+      font-family: var(--font-sans);
+      font-size: 32px;
+      font-weight: 800;
+      color: var(--text-primary);
+      margin-bottom: 12px;
+      letter-spacing: -0.02em;
+    }
+
+    .success-modal p {
+      font-size: 15px;
+      color: var(--text-secondary);
+      margin-bottom: 32px;
+      line-height: 1.7;
+    }
+
+    .download-options {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 32px;
+    }
+
+    .download-option {
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 20px;
+      cursor: pointer;
+      transition: border-color 0.2s, background 0.2s;
+      text-align: left;
+    }
+
+    .download-option:hover {
+      border-color: var(--accent);
+      background: rgba(79, 143, 247, 0.05);
+    }
+
+    .download-option h3 {
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 8px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .download-option p {
+      font-size: 12px;
+      color: var(--text-tertiary);
+      margin: 0;
+      line-height: 1.4;
+    }
+
+    .terminal-command {
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 16px;
+      margin-bottom: 24px;
+      text-align: left;
+    }
+
+    .terminal-label {
+      font-size: 12px;
+      color: var(--text-tertiary);
+      margin-bottom: 8px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .terminal-code {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      color: var(--accent);
+      word-break: break-all;
+      margin-bottom: 12px;
+      line-height: 1.6;
+    }
+
+    .copy-terminal-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-family: var(--font-mono);
+      cursor: pointer;
+      transition: color 0.15s, border-color 0.15s;
+    }
+
+    .copy-terminal-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--text-tertiary);
+    }
+
+    .copy-terminal-btn.copied {
+      color: var(--success);
+      border-color: var(--success);
+    }
+
+    .download-links {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+
+    .download-link {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-secondary);
+      text-decoration: none;
+      transition: border-color 0.2s, color 0.2s;
+      font-size: 14px;
+    }
+
+    .download-link:hover {
+      border-color: var(--accent);
+      color: var(--text-primary);
+    }
+
+    .download-link svg {
+      width: 16px;
+      height: 16px;
+    }
+
+    .close-btn {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      padding: 10px 24px;
+      border-radius: 6px;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: color 0.15s, border-color 0.15s;
+    }
+
+    .close-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--text-tertiary);
+    }
+
+    .next-steps {
+      background: rgba(79, 143, 247, 0.1);
+      border: 1px solid rgba(79, 143, 247, 0.2);
+      border-radius: 8px;
+      padding: 16px;
+      margin-top: 24px;
+      text-align: left;
+    }
+
+    .next-steps h4 {
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 8px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .next-steps ol {
+      margin: 0;
+      padding-left: 20px;
+      font-size: 13px;
+      color: var(--text-secondary);
+      line-height: 1.7;
+    }
+
+    .next-steps li {
+      margin-bottom: 6px;
+    }
+
+    /* Tabs */
+    .tab-buttons {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .tab-button {
+      padding: 12px 16px;
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      transition: color 0.2s, border-color 0.2s;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .tab-button:hover {
+      color: var(--text-primary);
+    }
+
+    .tab-button.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    .tab-content {
+      display: none;
+    }
+
+    .tab-content.active {
+      display: block;
+    }
+  </style>
+</head>
+
+<body style="background: var(--bg-primary);">
+
+  <div class="success-container">
+    <div class="success-modal">
+      <div class="success-icon">✓</div>
+      <h1>Welcome to Clawdia Pro!</h1>
+      <p>Your subscription is confirmed. You're all set.<br>Choose your preferred installation method below.</p>
+
+      <!-- Tab Navigation -->
+      <div class="tab-buttons">
+        <button class="tab-button active" data-tab="terminal">Terminal</button>
+        <button class="tab-button" data-tab="direct">Direct Download</button>
+      </div>
+
+      <!-- Terminal Tab -->
+      <div id="terminal-tab" class="tab-content active">
+        <div class="terminal-command">
+          <div class="terminal-label">Copy and paste this command:</div>
+          <div class="terminal-code" id="terminal-code">curl -L https://github.com/chillysbabybackribs/Clawdia/releases/download/v1.2.6/Clawdia.AppImage -o Clawdia && chmod +x Clawdia && ./Clawdia</div>
+          <button class="copy-terminal-btn" id="copy-btn">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <rect x="5" y="5" width="9" height="9" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+              <path d="M3 11V3a1.5 1.5 0 0 1 1.5-1.5H11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+            <span class="copy-text">Copy</span>
+          </button>
+        </div>
+        <p style="font-size: 12px; color: var(--text-tertiary); margin: 0;">Works on Linux, macOS, and Windows (with WSL2).</p>
+      </div>
+
+      <!-- Direct Download Tab -->
+      <div id="direct-tab" class="tab-content">
+        <div class="download-links">
+          <a href="https://github.com/chillysbabybackribs/Clawdia/releases/download/v1.2.6/Clawdia.AppImage" class="download-link">
+            <span>Linux (.AppImage)</span>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M8 1v10M4 7l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </a>
+          <a href="https://github.com/chillysbabybackribs/Clawdia/releases/download/v1.2.6/Clawdia.dmg" class="download-link">
+            <span>macOS (.dmg)</span>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M8 1v10M4 7l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </a>
+          <a href="https://github.com/chillysbabybackribs/Clawdia/releases/download/v1.2.6/Clawdia-setup.exe" class="download-link">
+            <span>Windows (.exe)</span>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M8 1v10M4 7l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </a>
+        </div>
+      </div>
+
+      <!-- Next Steps -->
+      <div class="next-steps">
+        <h4>Next Steps</h4>
+        <ol>
+          <li><strong>Download & Install</strong> — Choose your platform above</li>
+          <li><strong>Add your Anthropic API Key</strong> — Get a free $5 credit at console.anthropic.com</li>
+          <li><strong>Start working</strong> — Tell Claude what you want done</li>
+        </ol>
+      </div>
+
+      <!-- Close Button -->
+      <button class="close-btn" onclick="window.location.href='index.html'" style="width: 100%; margin-top: 24px;">
+        Back to Home
+      </button>
+    </div>
+  </div>
+
+  <script>
+    // Tab switching
+    document.querySelectorAll('.tab-button').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        const tabName = e.target.getAttribute('data-tab');
+        
+        // Deactivate all tabs
+        document.querySelectorAll('.tab-button').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+        
+        // Activate selected
+        e.target.classList.add('active');
+        document.getElementById(tabName + '-tab').classList.add('active');
+      });
+    });
+
+    // Copy terminal command
+    document.getElementById('copy-btn').addEventListener('click', () => {
+      const code = document.getElementById('terminal-code').textContent;
+      navigator.clipboard.writeText(code).then(() => {
+        const btn = document.getElementById('copy-btn');
+        const text = btn.querySelector('.copy-text');
+        text.textContent = 'Copied!';
+        btn.classList.add('copied');
+        setTimeout(() => {
+          text.textContent = 'Copy';
+          btn.classList.remove('copied');
+        }, 2000);
+      });
+    });
+  </script>
+
+</body>
+
+</html>
