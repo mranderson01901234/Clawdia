@@ -299,51 +299,23 @@
     <div class="success-modal">
       <div class="success-icon">✓</div>
       <h1>Welcome to Clawdia Pro!</h1>
-      <p>Your subscription is confirmed. You're all set.<br>Choose your preferred installation method below.</p>
+      <p>Your subscription is confirmed and a download code has been emailed to you.</p>
 
-      <!-- Tab Navigation -->
-      <div class="tab-buttons">
-        <button class="tab-button active" data-tab="terminal">Terminal</button>
-        <button class="tab-button" data-tab="direct">Direct Download</button>
+      <!-- Email Notification -->
+      <div class="next-steps" style="margin-top: 24px;">
+        <h4>📧 Check Your Email</h4>
+        <p style="font-size: 13px; color: var(--text-secondary); margin: 0; line-height: 1.6;">
+          We've sent your unique download code to your email. Use it to download Clawdia Pro on any platform. The code expires in 7 days.
+        </p>
       </div>
 
-      <!-- Terminal Tab -->
-      <div id="terminal-tab" class="tab-content active">
-        <div class="terminal-command">
-          <div class="terminal-label">Copy and paste this command:</div>
-          <div class="terminal-code" id="terminal-code">curl -L https://github.com/chillysbabybackribs/Clawdia/releases/download/v1.2.6/Clawdia.AppImage -o Clawdia && chmod +x Clawdia && ./Clawdia</div>
-          <button class="copy-terminal-btn" id="copy-btn">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-              <rect x="5" y="5" width="9" height="9" rx="1.5" stroke="currentColor" stroke-width="1.5" />
-              <path d="M3 11V3a1.5 1.5 0 0 1 1.5-1.5H11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-            </svg>
-            <span class="copy-text">Copy</span>
-          </button>
-        </div>
-        <p style="font-size: 12px; color: var(--text-tertiary); margin: 0;">Works on Linux, macOS, and Windows (with WSL2).</p>
-      </div>
-
-      <!-- Direct Download Tab -->
-      <div id="direct-tab" class="tab-content">
-        <div class="download-links">
-          <a href="https://github.com/chillysbabybackribs/Clawdia/releases/download/v1.2.6/Clawdia.AppImage" class="download-link">
-            <span>Linux (.AppImage)</span>
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-              <path d="M8 1v10M4 7l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </a>
-          <a href="https://github.com/chillysbabybackribs/Clawdia/releases/download/v1.2.6/Clawdia.dmg" class="download-link">
-            <span>macOS (.dmg)</span>
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-              <path d="M8 1v10M4 7l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </a>
-          <a href="https://github.com/chillysbabybackribs/Clawdia/releases/download/v1.2.6/Clawdia-setup.exe" class="download-link">
-            <span>Windows (.exe)</span>
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-              <path d="M8 1v10M4 7l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </a>
+      <!-- Manual Entry (in case email was missed) -->
+      <div style="margin-top: 24px; padding: 16px; background: rgba(79, 143, 247, 0.05); border: 1px solid rgba(79, 143, 247, 0.2); border-radius: 8px;">
+        <h4 style="font-family: var(--font-sans); font-size: 13px; font-weight: 700; color: var(--text-primary); margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em;">Didn't receive email?</h4>
+        <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; line-height: 1.6;">Enter your download code below:</p>
+        <div style="display: flex; gap: 8px;">
+          <input type="text" id="code-input" placeholder="CLAWDIA_ABC123XYZ" style="flex: 1; padding: 8px 12px; background: var(--bg-primary); border: 1px solid var(--border); border-radius: 4px; color: var(--text-primary); font-family: var(--font-mono); font-size: 12px;">
+          <button id="submit-code-btn" style="padding: 8px 16px; background: var(--accent); color: white; border: none; border-radius: 4px; font-size: 12px; font-weight: 700; cursor: pointer;">Continue</button>
         </div>
       </div>
 
@@ -351,8 +323,9 @@
       <div class="next-steps">
         <h4>Next Steps</h4>
         <ol>
-          <li><strong>Download & Install</strong> — Choose your platform above</li>
-          <li><strong>Add your Anthropic API Key</strong> — Get a free $5 credit at console.anthropic.com</li>
+          <li><strong>Get your code from email</strong> — Check your inbox (or spam folder)</li>
+          <li><strong>Download Clawdia</strong> — Use the code to access your download</li>
+          <li><strong>Add your API Key</strong> — Get a free $5 credit at console.anthropic.com</li>
           <li><strong>Start working</strong> — Tell Claude what you want done</li>
         </ol>
       </div>
@@ -365,34 +338,24 @@
   </div>
 
   <script>
-    // Tab switching
-    document.querySelectorAll('.tab-button').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const tabName = e.target.getAttribute('data-tab');
-        
-        // Deactivate all tabs
-        document.querySelectorAll('.tab-button').forEach(b => b.classList.remove('active'));
-        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-        
-        // Activate selected
-        e.target.classList.add('active');
-        document.getElementById(tabName + '-tab').classList.add('active');
-      });
+    // Handle download code submission
+    document.getElementById('submit-code-btn').addEventListener('click', () => {
+      const code = document.getElementById('code-input').value.trim();
+      if (!code) {
+        alert('Please enter your download code');
+        return;
+      }
+
+      // Redirect to download with the code
+      // The download will trigger via the platform detection in the API
+      window.location.href = `https://releases.openclawlocal.com/api/download?code=${code}`;
     });
 
-    // Copy terminal command
-    document.getElementById('copy-btn').addEventListener('click', () => {
-      const code = document.getElementById('terminal-code').textContent;
-      navigator.clipboard.writeText(code).then(() => {
-        const btn = document.getElementById('copy-btn');
-        const text = btn.querySelector('.copy-text');
-        text.textContent = 'Copied!';
-        btn.classList.add('copied');
-        setTimeout(() => {
-          text.textContent = 'Copy';
-          btn.classList.remove('copied');
-        }, 2000);
-      });
+    // Allow Enter key in input
+    document.getElementById('code-input').addEventListener('keypress', (e) => {
+      if (e.key === 'Enter') {
+        document.getElementById('submit-code-btn').click();
+      }
     });
   </script>
 
