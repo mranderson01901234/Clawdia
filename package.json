@@ -198,7 +198,7 @@
       "artifactName": "Clawdia-setup.exe"
     },
     "dmg": {
-      "artifactName": "Clawdia-${arch}.dmg",
+      "artifactName": "Clawdia.dmg",
       "contents": [
         {
           "x": 130,
