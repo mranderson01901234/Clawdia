@@ -4,22 +4,23 @@
    ─────────────────────────────────────────────── */
 
 :root {
-  --bg-primary: #0f0f0f;
-  --bg-secondary: #161616;
-  --bg-tertiary: #1c1c1c;
+  --bg-primary: #0a0a0a;
+  --bg-secondary: #141414;
+  --bg-tertiary: #1a1a1a;
   --bg-elevated: #242424;
-  --bg-code: #1c1c1c;
-  --accent: #0e7490;
+  --bg-code: #1a1a1a;
+  --accent: #06b6d4;
   --accent-hover: #0891b2;
-  --accent-glow: rgba(14, 116, 144, 0.15);
-  --text-primary: #e0e0e0;
-  --text-secondary: #808080;
-  --text-tertiary: #525252;
-  --border: #262626;
-  --border-subtle: rgba(255, 255, 255, 0.04);
-  --border-hover: #333;
+  --accent-glow: rgba(6, 182, 212, 0.15);
+  --text-primary: #f5f5f5;
+  --text-secondary: #a3a3a3;
+  --text-tertiary: #6b7280;
+  --border: #2d2d2d;
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --border-hover: #3d3d3d;
   --error: #f87171;
-  --success: #4ade80;
+  --success: #10b981;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', 'Consolas', monospace;
 }
 
@@ -52,11 +53,12 @@ html {
 body {
   background: var(--bg-primary);
   color: var(--text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 16px;
   font-weight: 400;
   line-height: 1.7;
   overflow-x: hidden;
+  letter-spacing: -0.01em;
 }
 
 a {
@@ -71,7 +73,7 @@ a:hover {
 
 strong {
   color: var(--text-primary);
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .container {
@@ -128,9 +130,10 @@ strong {
 
 .topbar-brand {
   font-size: 14px;
-  font-weight: 400;
-  color: var(--text-secondary);
-  letter-spacing: 0.35em;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: 0.25em;
+  font-family: var(--font-sans);
 }
 
 .topbar-links {
@@ -202,11 +205,12 @@ strong {
 
 .hero-title {
   font-size: clamp(2.2rem, 5vw, 3.8rem);
-  font-weight: 700;
-  letter-spacing: -0.04em;
+  font-weight: 800;
+  letter-spacing: -0.03em;
   line-height: 1.05;
   color: var(--text-primary);
   margin: 0 0 6px 0;
+  font-family: var(--font-sans);
 }
 
 /* ── Stacked tagline with strikethrough ── */
@@ -263,15 +267,17 @@ strong {
 }
 
 .hero-sub {
-  font-size: 20px;
+  font-size: 18px;
   color: var(--text-secondary);
-  line-height: 1.6;
-  margin-bottom: 0;
+  line-height: 1.7;
+  margin-bottom: 12px;
+  font-weight: 500;
+  font-family: var(--font-sans);
 }
 
 .text-bright {
-  color: var(--text-primary);
-  font-weight: 600;
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .hero-actions {
@@ -285,11 +291,11 @@ strong {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 22px;
+  padding: 11px 24px;
   border-radius: 6px;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 15px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   transition: background 0.15s, color 0.15s, border-color 0.15s, transform 0.1s;
   border: 1px solid var(--border);
@@ -371,14 +377,18 @@ strong {
 }
 
 .hero-pillar strong {
-  color: var(--text-primary);
-  font-size: 22px;
+  color: var(--accent);
+  font-size: 24px;
+  font-weight: 700;
+  font-family: var(--font-sans);
 }
 
 .hero-pillar span {
-  font-size: 18px;
+  font-size: 16px;
   color: var(--text-secondary);
-  line-height: 1.4;
+  line-height: 1.5;
+  font-weight: 500;
+  font-family: var(--font-sans);
 }
 
 .proof-highlight {
@@ -570,10 +580,10 @@ strong {
 }
 
 .section-title {
-  font-family: var(--font-mono);
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.18em;
+  font-family: var(--font-sans);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   text-align: center;
   margin-bottom: 48px;
@@ -606,11 +616,12 @@ strong {
 
 .feature-label {
   font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.15em;
+  font-weight: 700;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--text-primary);
   margin-bottom: 14px;
+  font-family: var(--font-sans);
 }
 
 .feature-text p {
@@ -733,11 +744,12 @@ strong {
 
 .feature-card h4 {
   font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.05em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-primary);
   margin-bottom: 8px;
+  font-family: var(--font-sans);
 }
 
 .feature-card p {
@@ -772,9 +784,10 @@ strong {
 
 .trust-item h4 {
   font-size: 16px;
-  font-weight: 600;
+  font-weight: 700;
   color: var(--text-primary);
   margin-bottom: 8px;
+  font-family: var(--font-sans);
 }
 
 .trust-item p {
@@ -804,9 +817,10 @@ strong {
 
 .faq-question {
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 700;
   color: var(--text-primary);
   margin-bottom: 6px;
+  font-family: var(--font-sans);
 }
 
 .faq-answer {
@@ -853,9 +867,10 @@ strong {
 
 .step h4 {
   font-size: 16px;
-  font-weight: 600;
+  font-weight: 700;
   margin-bottom: 8px;
   color: var(--text-primary);
+  font-family: var(--font-sans);
 }
 
 .step p {
@@ -944,11 +959,12 @@ strong {
 
 .download-all h3 {
   font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.15em;
+  font-weight: 700;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   margin-bottom: 20px;
+  font-family: var(--font-sans);
 }
 
 .download-grid {
@@ -982,9 +998,10 @@ strong {
 }
 
 .download-os {
-  font-weight: 600;
+  font-weight: 700;
   font-size: 15px;
   color: var(--text-primary);
+  font-family: var(--font-sans);
 }
 
 .download-format {
@@ -1012,10 +1029,11 @@ strong {
 
 .footer-brand {
   font-size: 14px;
-  font-weight: 400;
-  letter-spacing: 0.35em;
-  color: var(--text-tertiary);
+  font-weight: 700;
+  letter-spacing: 0.25em;
+  color: var(--text-secondary);
   margin-bottom: 12px;
+  font-family: var(--font-sans);
 }
 
 .footer-author {
