@@ -379,14 +379,33 @@ function bindCapabilityPlatformControls(): void {
 async function loadCapabilityPlatformStatus(): Promise<void> {
   const summaryEl = document.getElementById('capability-platform-summary');
   if (summaryEl) {
-    summaryEl.textContent = 'Loading capability platform status...';
+    summaryEl.innerHTML = '<span style="opacity: 0.6;">⏳ Loading capability platform status...</span>';
   }
+  
   try {
-    const status = await window.api.getCapabilityPlatformStatus();
+    // Set a 5-second timeout for the status fetch
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('timeout')), 5000)
+    );
+    
+    const status = await Promise.race([
+      window.api.getCapabilityPlatformStatus(),
+      timeoutPromise,
+    ]);
+    
     renderCapabilityPlatformStatus(status);
-  } catch {
+  } catch (err) {
     if (summaryEl) {
-      summaryEl.textContent = 'Unable to load capability platform status.';
+      const isTimeout = (err as any)?.message === 'timeout';
+      summaryEl.innerHTML = `
+        <span style="opacity: 0.7; font-size: 0.9em;">
+          ${isTimeout ? '⏱️ Capability platform status took too long to load.' : '⚠️ Unable to load capability platform status.'}
+        </span>
+        <button id="capability-platform-refresh-manual" style="margin-top: 8px; padding: 4px 12px; font-size: 0.85em;" class="secondary" type="button">Try again</button>
+      `;
+      document.getElementById('capability-platform-refresh-manual')?.addEventListener('click', () => {
+        void loadCapabilityPlatformStatus();
+      });
     }
   }
 }

@@ -20,6 +20,7 @@ import { appendError, handleOutputWheel, hideThinking, isOutputNearBottom, scrol
 import { startActivityFeed, renderStaticActivityFeed } from './activity-feed';
 import { startEnhancedActivityFeed } from './enhanced-activity-feed';
 import { beginActivityPulse, resetActivityPulse } from './activity-pulse';
+import { resetToolActivity } from './tool-activity';
 
 // ============================================================
 // STRUCTURAL MAP (from pre-split renderer audit)
@@ -632,6 +633,7 @@ async function sendMessage(): Promise<void> {
 
   setStreaming(true);
   resetActivityPulse();
+  resetToolActivity();  // Reset tool activity panel for new message
   beginActivityPulse();
   appState.fullStreamBuffer = '';
   const requestMessageId = crypto.randomUUID();

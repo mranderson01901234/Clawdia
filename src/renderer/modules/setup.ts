@@ -106,7 +106,6 @@ export function setSetupMode(enabled: boolean): void {
     elements.setupArcadeHost.classList.add('hidden');
     elements.setupArcadeBtn.textContent = 'Play arcade while you set up';
     // Hide all view panels when entering setup
-    elements.readmeView.classList.add('hidden');
     elements.conversationsView.classList.add('hidden');
     elements.settingsView.classList.add('hidden');
     elements.taskView.classList.add('hidden');

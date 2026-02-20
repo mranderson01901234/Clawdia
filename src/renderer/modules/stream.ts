@@ -1,6 +1,7 @@
 import { hideArcade } from '../arcade/menu';
 import { renderMarkdown } from './markdown';
 import { cleanupPulseLines, isActivityPulseActive } from './activity-pulse';
+import { onStreamStart, onStreamEnd } from './tool-activity';
 import {
   appState,
   AUTO_SCROLL_BOTTOM_THRESHOLD_PX,
@@ -303,6 +304,8 @@ function startAssistantMessage(): void {
   appState.streamingContainer.className = 'assistant-content streaming';
   elements.outputEl.appendChild(appState.streamingContainer);
   appState.currentTextChunk = null;
+  // Lifecycle: Notify tool activity panel that streaming has started
+  onStreamStart();
 }
 
 function scheduleStreamFlush(): void {
@@ -352,25 +355,34 @@ function finalizeAssistantMessage(fullText: string): void {
   }
   flushPendingStreamText();
   cleanupPulseLines();
+  
+  // Lifecycle: Notify tool activity panel that streaming has ended
+  onStreamEnd();
 
   appState.streamingContainer.classList.remove('streaming');
   const finalText = fullText || appState.fullStreamBuffer;
   const target = appState.streamingContainer;
-  target.innerHTML = '<div class="markdown-content"><p>' + MARKDOWN_RENDER_BUSY_TEXT + '</p></div>';
-
+  
   // Capture auto-follow intent BEFORE clearing streamingContainer so
   // the scroll after markdown render honours the user's position.
   const shouldFollow = appState.shouldAutoFollowOutput;
 
+  // Smooth markdown transition: Fade out raw text, render markdown, fade in
+  // This avoids the jarring transition from plain text to styled markdown.
+  target.classList.add('fading-to-markdown');
+  
   window.setTimeout(() => {
     const rendered = renderMarkdown(finalText);
     target.innerHTML = '<div class="markdown-content">' + rendered + '</div>';
+    target.classList.remove('fading-to-markdown');
+    target.classList.add('markdown-ready');
+    
     // Scroll AFTER the markdown render which may change the container height
     // significantly (code blocks, lists, tables, etc.).
     if (shouldFollow) {
       scrollToBottom(true);
     }
-  }, 0);
+  }, 50);
 
   appState.currentTextChunk = null;
   appState.streamingContainer = null;

@@ -19,9 +19,9 @@
   --text-secondary: #636370;
   --text-tertiary: #4a4a56;
   --text-shimmer: #9e9eaa;
-  --accent: #0e7490;
-  --accent-hover: #0891b2;
-  --accent-subtle: rgba(14, 116, 144, 0.12);
+  --accent: #4f8ff7;
+  --accent-hover: #3d7de8;
+  --accent-subtle: rgba(79, 143, 247, 0.12);
   --border: #1e1e24;
   --border-subtle: rgba(255, 255, 255, 0.03);
   --border-hover: #2c2c34;
@@ -453,8 +453,8 @@ body {
 
 .setup-input-wrap input:focus {
   outline: none;
-  border-color: #0e7490;
-  box-shadow: 0 0 0 2px rgba(14, 116, 144, 0.15);
+  border-color: #4f8ff7;
+  box-shadow: 0 0 0 2px rgba(79, 143, 247, 0.15);
 }
 
 .setup-visibility-btn {
@@ -485,22 +485,22 @@ body {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  background: linear-gradient(180deg, #0c6b82 0%, #095568 100%);
-  border: 1px solid rgba(14, 116, 144, 0.3);
-  box-shadow: 0 2px 8px rgba(8, 90, 112, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  background: linear-gradient(180deg, #5b9bfe 0%, #4f8ff7 100%);
+  border: 1px solid rgba(79, 143, 247, 0.3);
+  box-shadow: 0 2px 8px rgba(79, 143, 247, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   letter-spacing: 0.02em;
   transition: all 0.2s ease;
 }
 
 .setup-save-btn:hover:not(:disabled) {
-  background: linear-gradient(180deg, #0e7d96 0%, #0a6278 100%);
-  box-shadow: 0 3px 12px rgba(8, 90, 112, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  background: linear-gradient(180deg, #6ba3f8 0%, #5b9bfe 100%);
+  box-shadow: 0 3px 12px rgba(79, 143, 247, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   transform: translateY(-1px);
 }
 
 .setup-save-btn:active:not(:disabled) {
   transform: translateY(0);
-  box-shadow: 0 1px 4px rgba(8, 90, 112, 0.2);
+  box-shadow: 0 1px 4px rgba(79, 143, 247, 0.2);
 }
 
 .setup-save-btn.success {
@@ -957,6 +957,17 @@ body {
   }
 }
 
+/* Smooth markdown transition: fade from plain text to styled markdown */
+.assistant-content.fading-to-markdown {
+  opacity: 0.6;
+  transition: opacity 0.3s ease-in;
+}
+
+.assistant-content.markdown-ready {
+  opacity: 1;
+  transition: opacity 0.2s ease-out;
+}
+
 /* ============================================================================
    INPUT SECTION
    ============================================================================ */
@@ -997,8 +1008,8 @@ body {
 
 #prompt:focus {
   outline: none;
-  border-color: rgba(14, 116, 144, 0.3);
-  box-shadow: 0 0 0 3px rgba(14, 116, 144, 0.08);
+  border-color: rgba(79, 143, 247, 0.3);
+  box-shadow: 0 0 0 3px rgba(79, 143, 247, 0.08);
 }
 
 #prompt::placeholder {
@@ -1099,20 +1110,14 @@ button.primary:hover:not(:disabled) {
   color: var(--text-tertiary);
 }
 
-/* Arrow icon via pseudo-element */
-#send.primary::after {
-  content: '';
-  display: block;
-  width: 12px;
-  height: 12px;
-  border-right: 2px solid currentColor;
-  border-top: 2px solid currentColor;
-  transform: rotate(-45deg) translate(-1px, 1px);
+/* Send button SVG icon */
+#send.primary svg {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  fill: none;
 }
-
-/* Send hover/active/disabled handled above to avoid duplicate rules */
-
-/* Active/Disabled states handled in the main #send block */
 
 button.secondary {
   background-color: transparent;
@@ -1726,7 +1731,7 @@ button:disabled {
 .form-group input:focus {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(14, 116, 144, 0.12);
+  box-shadow: 0 0 0 2px rgba(79, 143, 247, 0.12);
 }
 
 .form-group button {
@@ -1787,7 +1792,7 @@ button:disabled {
 .form-group select:focus {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(14, 116, 144, 0.12);
+  box-shadow: 0 0 0 2px rgba(79, 143, 247, 0.12);
 }
 
 .settings-section-label {
@@ -2024,8 +2029,8 @@ button.danger:hover:not(:disabled) {
 
 .setup-model-select:focus {
   outline: none;
-  border-color: #0e7490;
-  box-shadow: 0 0 0 2px rgba(14, 116, 144, 0.15);
+  border-color: #4f8ff7;
+  box-shadow: 0 0 0 2px rgba(79, 143, 247, 0.15);
 }
 
 /* ============================================================================
@@ -5746,7 +5751,7 @@ input:focus-visible+.toggle-slider {
 .sidebar-nav-btn--active {
   color: #fff;
   border-left-color: var(--accent);
-  background: rgba(14, 116, 144, 0.12);
+  background: rgba(79, 143, 247, 0.12);
 }
 
 .sidebar-nav-badge {
@@ -5765,16 +5770,16 @@ input:focus-visible+.toggle-slider {
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  border: 1px solid rgba(14, 116, 144, 0.35) !important;
-  border-left: 1px solid rgba(14, 116, 144, 0.35) !important;
+  border: 1px solid rgba(79, 143, 247, 0.35) !important;
+  border-left: 1px solid rgba(79, 143, 247, 0.35) !important;
   color: var(--accent);
-  background: rgba(14, 116, 144, 0.12);
+  background: rgba(79, 143, 247, 0.12);
   margin-bottom: 2px;
   transition: all 0.2s ease;
 }
 
 .sidebar-new-chat-btn:hover {
-  background: rgba(14, 116, 144, 0.2) !important;
+  background: rgba(79, 143, 247, 0.2) !important;
   color: #fff !important;
   border-color: rgba(8, 145, 178, 0.55) !important;
   transform: scale(1.05);
@@ -5901,8 +5906,8 @@ input:focus-visible+.toggle-slider {
 }
 
 .conv-view-item--active {
-  background: rgba(14, 116, 144, 0.12);
-  border: 1px solid rgba(14, 116, 144, 0.2);
+  background: rgba(79, 143, 247, 0.12);
+  border: 1px solid rgba(79, 143, 247, 0.2);
 }
 
 .conv-view-item-body {

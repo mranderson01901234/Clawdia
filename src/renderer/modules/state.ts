@@ -156,8 +156,7 @@ export const appState = {
   visibleAddressSuggestions: [] as string[],
   highlightedAddressSuggestionIndex: -1,
   currentBrowserUrl: '',  // tracks the actual URL of the active browser tab
-  readmeVisible: false,
-  activeView: 'chat' as 'chat' | 'tasks' | 'conversations' | 'readme' | 'settings' | 'timeline',
+  activeView: 'chat' as 'chat' | 'tasks' | 'conversations' | 'settings' | 'timeline',
 };
 
 export const elements = {} as {
@@ -222,7 +221,6 @@ export const elements = {} as {
   panelMinBtn: HTMLElement | null;
   panelMaxBtn: HTMLElement | null;
   panelCloseBtn: HTMLElement | null;
-  readmeView: HTMLDivElement;
   browserMenuBtn: HTMLButtonElement;
   browserMenuDropdown: HTMLDivElement;
   browserMenuBody: HTMLDivElement;
@@ -261,7 +259,6 @@ export const elements = {} as {
   navTasksBtn: HTMLButtonElement;
   navTasksBadge: HTMLSpanElement;
   navTimelineBtn: HTMLButtonElement;
-  navReadmeBtn: HTMLButtonElement;
   navTelegramBtn: HTMLButtonElement;
   navSettingsBtn: HTMLButtonElement;
   taskView: HTMLDivElement;
@@ -351,7 +348,6 @@ export function initElements(): void {
   elements.panelMinBtn = document.getElementById('panel-min-btn');
   elements.panelMaxBtn = document.getElementById('panel-max-btn');
   elements.panelCloseBtn = document.getElementById('panel-close-btn');
-  elements.readmeView = required<HTMLDivElement>('readme-view');
   elements.browserMenuBtn = required<HTMLButtonElement>('browser-menu-btn');
   elements.browserMenuDropdown = required<HTMLDivElement>('browser-menu-dropdown');
   elements.browserMenuBody = required<HTMLDivElement>('browser-menu-body');
@@ -390,7 +386,6 @@ export function initElements(): void {
   elements.navTasksBtn = required<HTMLButtonElement>('nav-tasks');
   elements.navTasksBadge = required<HTMLSpanElement>('nav-tasks-badge');
   elements.navTimelineBtn = required<HTMLButtonElement>('nav-timeline');
-  elements.navReadmeBtn = required<HTMLButtonElement>('nav-readme');
   elements.navTelegramBtn = required<HTMLButtonElement>('nav-telegram');
   elements.navSettingsBtn = required<HTMLButtonElement>('nav-settings');
   elements.taskView = required<HTMLDivElement>('task-view');

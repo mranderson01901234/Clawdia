@@ -37,7 +37,7 @@ function initClock(): void {
   setInterval(updateClock, 60000);
 }
 
-function switchView(view: 'chat' | 'tasks' | 'conversations' | 'readme' | 'settings' | 'timeline' | 'telegram'): void {
+function switchView(view: 'chat' | 'tasks' | 'conversations' | 'settings' | 'timeline' | 'telegram'): void {
   if (appState.activeView === view) return;
   appState.activeView = view;
 
@@ -47,7 +47,6 @@ function switchView(view: 'chat' | 'tasks' | 'conversations' | 'readme' | 'setti
     { btn: elements.navChatBtn, active: chatOrConvActive },
     { btn: elements.navTasksBtn, active: view === 'tasks' },
     { btn: elements.navTimelineBtn, active: view === 'timeline' },
-    { btn: elements.navReadmeBtn, active: view === 'readme' },
     { btn: elements.navTelegramBtn, active: view === 'telegram' },
     { btn: elements.navSettingsBtn, active: view === 'settings' },
   ];
@@ -61,7 +60,6 @@ function switchView(view: 'chat' | 'tasks' | 'conversations' | 'readme' | 'setti
   elements.taskView.classList.toggle('hidden', view !== 'tasks');
   elements.timelineView.classList.toggle('hidden', view !== 'timeline');
   elements.conversationsView.classList.toggle('hidden', view !== 'conversations');
-  elements.readmeView.classList.toggle('hidden', view !== 'readme');
   elements.settingsView.classList.toggle('hidden', view !== 'settings');
 
   if (view === 'tasks') {
@@ -106,7 +104,6 @@ function initSidebarNav(): void {
 
   elements.navTasksBtn.addEventListener('click', () => switchView('tasks'));
   elements.navTimelineBtn.addEventListener('click', () => switchView('timeline'));
-  elements.navReadmeBtn.addEventListener('click', () => switchView('readme'));
   elements.navTelegramBtn.addEventListener('click', () => switchView('telegram'));
   elements.navSettingsBtn.addEventListener('click', () => switchView('settings'));
 

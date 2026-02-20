@@ -15,6 +15,7 @@ let backdropEl: HTMLDivElement | null = null;
 let expanded = false;
 let currentEntries: ToolActivityEntry[] = [];
 let currentWarning: string | undefined;
+let isStreaming = false;  // Track if a response is currently streaming
 
 const TOOL_ICONS: Record<string, string> = {
   browser_search: '🔍',
@@ -274,32 +275,51 @@ function handleToolActivitySummary(summary: ToolActivitySummary): void {
   }
 }
 
-/** Reset the panel for a new message. */
+/** Mark the start of streaming — automatically show the tool activity panel. */
+export function onStreamStart(): void {
+  createPanel();
+  isStreaming = true;
+  if (panelEl) {
+    panelEl.classList.remove('hidden');
+    panelEl.classList.remove('finalized');
+  }
+  // Don't expand automatically — let user expand if interested
+  expanded = false;
+  if (panelEl) panelEl.classList.remove('expanded');
+}
+
+/** Mark the end of streaming — tool activity is now finalized. */
+export function onStreamEnd(): void {
+  isStreaming = false;
+  if (panelEl) {
+    panelEl.classList.add('finalized');
+  }
+}
+
+/** Reset the panel for a new message. Comprehensive reset. */
 export function resetToolActivity(): void {
   currentEntries = [];
   currentWarning = undefined;
   expanded = false;
-  if (panelEl) panelEl.classList.add('hidden');
-  if (panelEl) panelEl.classList.remove('expanded', 'has-warning');
+  isStreaming = false;
+  if (panelEl) {
+    panelEl.classList.add('hidden');
+    panelEl.classList.remove('expanded', 'has-warning', 'finalized');
+  }
   if (listEl) listEl.innerHTML = '';
   if (warningEl) {
     warningEl.classList.add('hidden');
     warningEl.textContent = '';
   }
-  updateBadge();
+  if (badgeEl) badgeEl.textContent = '0 tool calls';
 }
 
 export function initToolActivity(): void {
   createPanel();
+  // Start hidden — will be shown when streaming begins
   panelEl?.classList.add('hidden');
 
   window.api.onToolActivity(handleToolActivity);
   window.api.onToolActivitySummary(handleToolActivitySummary);
   window.api.onToolOutput(handleToolOutput);
-
-  // Reset when a new message starts streaming
-  window.api.onStreamText(() => {
-    // Only reset if panel is currently showing a summary (not mid-stream)
-    // The reset happens at send time in chat.ts instead
-  });
 }

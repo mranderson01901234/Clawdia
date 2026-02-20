@@ -632,12 +632,35 @@ class EnhancedActivityFeed {
       const primaryBtn = document.createElement('button');
       primaryBtn.className = 'action-required-btn action-required-btn--primary';
       primaryBtn.textContent = card.primaryAction.label;
-      primaryBtn.addEventListener('click', () => {
-        // Execute command via shell_exec
+      primaryBtn.addEventListener('click', async () => {
+        // Execute command by injecting it into the chat as a user message
+        const command = card.primaryAction!.command;
         primaryBtn.disabled = true;
-        primaryBtn.textContent = 'Running...';
-        // TODO: Wire to actual shell_exec tool call
-        console.log('Execute command:', card.primaryAction!.command);
+        primaryBtn.textContent = 'Executing...';
+        
+        try {
+          // Get the prompt element and populate it with the command
+          const promptEl = document.getElementById('prompt') as HTMLTextAreaElement;
+          if (promptEl) {
+            promptEl.value = `Execute this command for me: ${command}`;
+            
+            // Trigger send message
+            const sendBtn = document.getElementById('send') as HTMLButtonElement;
+            if (sendBtn) {
+              sendBtn.click();
+              
+              // Update button to show success
+              setTimeout(() => {
+                primaryBtn.textContent = '✓ Command sent to Claude';
+                primaryBtn.disabled = false;
+              }, 500);
+            }
+          }
+        } catch (err) {
+          console.error('[ActionCard] Failed to execute command:', err);
+          primaryBtn.textContent = 'Failed to execute';
+          primaryBtn.disabled = false;
+        }
       });
       actionsContainer.appendChild(primaryBtn);
     }
