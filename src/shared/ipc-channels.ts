@@ -47,6 +47,8 @@ export const IPC = {
   // Model
   MODEL_GET: 'model:get',
   MODEL_SET: 'model:set',
+  PROVIDER_GET: 'provider:get',
+  PROVIDER_SET: 'provider:set',
 
   // Window
   WINDOW_MINIMIZE: 'window:minimize',

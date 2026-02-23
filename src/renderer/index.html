@@ -239,12 +239,19 @@
                 <h1 class="setup-title">C L A W D I A</h1>
                 <p class="setup-subtitle">AI Desktop Workspace</p>
               </div>
-              <p class="setup-message">
+              <p id="setup-provider-message" class="setup-message">
                 Enter your Anthropic API key to get started. Your key is stored locally and never leaves your machine.
               </p>
               <button id="setup-get-key-link" class="setup-link-btn" type="button">
                 Get an API key at console.anthropic.com
               </button>
+              <div class="setup-model-section">
+                <label class="setup-model-label" for="setup-provider-select">Provider</label>
+                <select id="setup-provider-select" class="setup-model-select">
+                  <option value="anthropic">Anthropic</option>
+                  <option value="gemini">Gemini</option>
+                </select>
+              </div>
               <div class="setup-input-wrap">
                 <input id="setup-api-key-input" type="password" placeholder="sk-ant-..." autocomplete="off"
                   spellcheck="false">
@@ -290,7 +297,7 @@
             <div class="form-group">
               <div class="api-key-label-row">
                 <label>API Key</label>
-                <button class="get-key-btn" type="button" data-url="https://console.anthropic.com/settings/keys"
+                <button id="settings-provider-key-link" class="get-key-btn" type="button" data-url="https://console.anthropic.com/settings/keys"
                   title="Get API key">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                     stroke-linecap="round" stroke-linejoin="round">
@@ -336,7 +343,15 @@
             <div class="settings-section-label">Model</div>
 
             <div class="form-group">
-              <label for="settings-model-select">Claude Model</label>
+              <label for="settings-provider-select">Provider</label>
+              <select id="settings-provider-select">
+                <option value="anthropic">Anthropic</option>
+                <option value="gemini">Gemini</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label for="settings-model-select">Model</label>
               <select id="settings-model-select">
                 <!-- Populated dynamically from CLAUDE_MODELS -->
               </select>

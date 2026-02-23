@@ -2,11 +2,10 @@ import { SiteKnowledgeBase } from './site-knowledge';
 import { UserMemory } from './user-memory';
 import type { Message } from '../../shared/types';
 import { createLogger } from '../logger';
-import { AnthropicClient } from '../llm/client';
+import type { LLMClient } from '../llm/client';
+import { getModelProvider, resolveModelId } from '../../shared/models';
 
 const log = createLogger('learning');
-const EXTRACTION_MODEL = 'claude-haiku-4-5-20251001';
-
 let siteKnowledge: SiteKnowledgeBase | null = null;
 let userMemory: UserMemory | null = null;
 const extractionCounts = new Map<string, number>();
@@ -41,7 +40,7 @@ function getUserMemory(): UserMemory | null {
 function maybeExtractMemories(
   conversationId: string,
   conversationMessages: Message[],
-  client: AnthropicClient
+  client: LLMClient
 ): void {
   if (!userMemory) return;
   const lastExtractedAt = extractionCounts.get(conversationId) ?? 0;
@@ -74,12 +73,13 @@ IMPORTANT: Only extract information the user explicitly stated or clearly implie
   // Non-blocking
   void (async () => {
     try {
+      const extractionModel = resolveModelId('haiku', getModelProvider(client.getModel()));
       const response = await client.chat(
         [...recent, { role: 'user', content: extractionPrompt } as Message],
         [],
         '',
         undefined,
-        { maxTokens: 500, model: EXTRACTION_MODEL }
+        { maxTokens: 500, model: extractionModel }
       );
 
       const text = response.content
@@ -109,7 +109,7 @@ IMPORTANT: Only extract information the user explicitly stated or clearly implie
 async function flushBeforePrune(
   conversationId: string,
   doomedMessages: Message[],
-  client: AnthropicClient
+  client: LLMClient
 ): Promise<void> {
   try {
     if (!userMemory) return;
@@ -139,7 +139,7 @@ ${content}`;
 
     const response = await client.complete([
       { role: 'user', content: extractionPrompt },
-    ], { maxTokens: 1024, model: EXTRACTION_MODEL });
+    ], { maxTokens: 1024, model: resolveModelId('haiku', getModelProvider(client.getModel())) });
 
     const text = response.text;
 

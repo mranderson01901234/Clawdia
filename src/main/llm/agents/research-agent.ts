@@ -16,9 +16,10 @@
  * IPC: Emits RESEARCH_PROGRESS events for real-time UI updates.
  */
 
-import { AnthropicClient } from '../client';
+import { AnthropicClient, type LLMClient } from '../client';
+import { GeminiClient } from '../gemini-client';
 import { store } from '../../store';
-import { getModelConfig } from '../../../shared/models';
+import { DEFAULT_PROVIDER, resolveModelId, type LLMProvider } from '../../../shared/models';
 import { search, type ConsensusResult } from '../../search/backends';
 import { executeTool as executeBrowserTool } from '../../browser/tools';
 import { Message } from '../../../shared/types';
@@ -65,9 +66,6 @@ export interface DeepResearchInput {
 // ============================================================================
 // CONSTANTS
 // ============================================================================
-
-/** Model to use for sub-agent planning/synthesis (cheapest available) */
-const SUB_AGENT_MODEL = 'claude-haiku-4-5-20251001';
 
 const PLANNING_PROMPT = `You are a research planning assistant. Given a topic, break it into specific search angles that can be independently researched.
 
@@ -170,13 +168,17 @@ export async function executeDeepResearch(
 
   log.info(`[DeepResearch] Starting: "${topic}" depth=${depth} maxAngles=${maxAngles} readPages=${shouldReadPages}`);
 
-  // Get API key and create a cheap sub-agent client
-  const apiKey = store.get('anthropicApiKey') as string;
-  if (!apiKey) return 'Error: No API key configured. Please set your Anthropic API key in settings.';
+  // Get API key and create a cheap sub-agent client for the active provider.
+  const provider = ((store.get('selectedProvider') as LLMProvider | undefined) || DEFAULT_PROVIDER);
+  const apiKey = provider === 'gemini'
+    ? ((store.get('geminiApiKey') as string | undefined) || '').trim()
+    : ((store.get('anthropicApiKey') as string | undefined) || '').trim();
+  if (!apiKey) return `Error: No ${provider} API key configured. Please set your API key in settings.`;
 
-  // Use Haiku for sub-agent work (cheap + fast). Fall back to whatever model is selected.
-  const subAgentModelId = getModelConfig(SUB_AGENT_MODEL) ? SUB_AGENT_MODEL : (store.get('selectedModel') as string) || SUB_AGENT_MODEL;
-  const subClient = new AnthropicClient(apiKey, subAgentModelId);
+  const subAgentModelId = resolveModelId('haiku', provider);
+  const subClient: LLMClient = provider === 'gemini'
+    ? new GeminiClient(apiKey, subAgentModelId)
+    : new AnthropicClient(apiKey, subAgentModelId);
 
   try {
     // ---- PHASE 1: PLAN ----
@@ -267,7 +269,7 @@ export async function executeDeepResearch(
 // ============================================================================
 
 async function planResearchAngles(
-  client: AnthropicClient,
+  client: LLMClient,
   topic: string,
   maxAngles: number,
 ): Promise<ResearchAngle[]> {
@@ -392,7 +394,7 @@ async function enrichWithPageContent(
 // ============================================================================
 
 async function synthesizeEvidence(
-  client: AnthropicClient,
+  client: LLMClient,
   topic: string,
   evidence: GatheredEvidence[],
 ): Promise<string> {

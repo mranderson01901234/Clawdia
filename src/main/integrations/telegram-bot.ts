@@ -10,7 +10,7 @@ import { IPC_EVENTS } from '../../shared/ipc-channels';
 import { processChatMessage } from '../llm/chat-pipeline';
 import { listTasks } from '../tasks/task-store';
 import { collectMetrics } from '../dashboard/metrics';
-import type { AnthropicClient } from '../llm/client';
+import type { LLMClient } from '../llm/client';
 import type { ConversationManager } from '../llm/conversation';
 import type { ToolLoopEmitter } from '../../shared/types';
 import type { PersistentTask } from '../../shared/task-types';
@@ -40,7 +40,7 @@ const MAX_ERRORS_BEFORE_DISCONNECTED = 10;
 export interface TelegramDeps {
   getApiKey: () => string;
   getSelectedModel: () => string;
-  getClient: (apiKey: string, model: string) => AnthropicClient;
+  getClient: (apiKey: string, model: string) => LLMClient;
   conversationManager: ConversationManager;
   getMainWindow: () => BrowserWindow | null;
   getAuthorizedChatId: () => number | undefined;

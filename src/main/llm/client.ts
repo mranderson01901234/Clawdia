@@ -195,11 +195,42 @@ export interface LLMResponse {
   };
 }
 
+export interface LLMChatOptions {
+  maxTokens?: number;
+  onToolUse?: (toolUse: ToolUse) => Promise<string> | string | undefined;
+  model?: string;
+  signal?: AbortSignal;
+  dynamicSystemPrompt?: string;
+  enableCompaction?: boolean;
+  enableContextEditing?: boolean;
+  /** Provider hint: require at least one tool call when tools are supplied. */
+  forceToolUse?: boolean;
+}
+
+export interface LLMClient {
+  getModel(): string;
+  chat(
+    messages: Message[],
+    tools: ToolDefinition[],
+    systemPrompt: string,
+    onText?: (text: string) => void,
+    options?: LLMChatOptions,
+  ): Promise<LLMResponse>;
+  complete(
+    messages: any[],
+    options?: {
+      maxTokens?: number;
+      model?: string;
+      signal?: AbortSignal;
+    }
+  ): Promise<{ text: string; usage: LLMResponse['usage'] }>;
+}
+
 // ============================================================================
 // ANTHROPIC CLIENT
 // ============================================================================
 
-export class AnthropicClient {
+export class AnthropicClient implements LLMClient {
   private client: Anthropic;
   private model: string;
   /** Runtime compatibility switch: some API/model combos reject context_management. */
@@ -219,15 +250,7 @@ export class AnthropicClient {
     tools: ToolDefinition[],
     systemPrompt: string,
     onText?: (text: string) => void,
-    options?: {
-      maxTokens?: number;
-      onToolUse?: (toolUse: ToolUse) => Promise<string> | string | undefined;
-      model?: string;
-      signal?: AbortSignal;
-      dynamicSystemPrompt?: string;
-      enableCompaction?: boolean;
-      enableContextEditing?: boolean;
-    }
+    options?: LLMChatOptions
   ): Promise<LLMResponse> {
     // Convert messages to Anthropic format
     const anthropicMessages = this.convertMessages(messages);

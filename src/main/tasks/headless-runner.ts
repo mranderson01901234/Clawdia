@@ -9,9 +9,10 @@ import { ExecutorRunner } from './executor-runner';
 import { estimateFullRunCost, estimateExecutorCost } from './cost-estimator';
 import { createTaskContext } from './task-browser';
 import type { PersistentTask, RunStatus } from '../../shared/task-types';
-import { resolveModelId } from '../../shared/models';
+import { getModelProvider, resolveModelId } from '../../shared/models';
 import { createLogger } from '../logger';
 import { ApprovalDecision, ApprovalRequest } from '../../shared/autonomy';
+import type { LLMClient } from '../llm/client';
 
 const log = createLogger('headless-runner');
 
@@ -35,7 +36,7 @@ export interface TaskRunResult {
 
 interface RunnerDeps {
     getApiKey: () => string;
-    getClient: (apiKey: string, model: string) => any; // AnthropicClient
+    getClient: (apiKey: string, model: string) => LLMClient;
     getDefaultModel: () => string;
     requestApproval?: (request: ApprovalRequest) => Promise<ApprovalDecision>;
 }
@@ -91,7 +92,7 @@ export async function executeTask(task: PersistentTask): Promise<TaskRunResult> 
         }
 
         try {
-            const haikuClient = deps.getClient(apiKey, resolveModelId('haiku'));
+            const haikuClient = deps.getClient(apiKey, resolveModelId('haiku', getModelProvider(deps.getDefaultModel())));
             const runner = new ExecutorRunner(haikuClient, execIsolatedPage);
             const result = await runner.run(executor);
 
@@ -180,7 +181,8 @@ async function executeFullLlmRun(task: PersistentTask, startTime: number): Promi
     executionPrompt = LOGIN_DETECTION_INSTRUCTION + executionPrompt;
 
     // Select model: task-specific override → default, resolving short names like "haiku"
-    const model = resolveModelId(task.model || deps.getDefaultModel());
+    const defaultModel = deps.getDefaultModel();
+    const model = resolveModelId(task.model || defaultModel, getModelProvider(defaultModel));
     const client = deps.getClient(apiKey, model);
 
     // Create a run record

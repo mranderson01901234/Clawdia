@@ -19,7 +19,8 @@ import { extractDocument } from './documents/extractor';
 import { createDocument } from './documents/creator';
 import { setupBrowserIpc, setMainWindow, closeBrowser, initPlaywright, setCdpPort, stopSessionReaper, killOrphanedCDPProcesses } from './browser/manager';
 import { BROWSER_TOOL_DEFINITIONS, registerPlaywrightSearchFallback } from './browser/tools';
-import { AnthropicClient } from './llm/client';
+import { AnthropicClient, type LLMClient } from './llm/client';
+import { GeminiClient } from './llm/gemini-client';
 import { ConversationManager } from './llm/conversation';
 import { ToolLoop, clearPrefetchCache } from './llm/tool-loop';
 import { processChatMessage } from './llm/chat-pipeline';
@@ -42,7 +43,7 @@ import {
 import { setAmbientSummary } from './llm/system-prompt';
 import { strategyCache } from './llm/strategy-cache';
 import { store, runMigrations, resetStore, DEFAULT_AMBIENT_SETTINGS, type AmbientSettings, type ChatTabState, type ClawdiaStoreSchema } from './store';
-import { DEFAULT_MODEL } from '../shared/models';
+import { DEFAULT_MODEL, DEFAULT_PROVIDER, getModelsForProvider, getModelProvider, type LLMProvider } from '../shared/models';
 import { usageTracker } from './usage-tracker';
 import { createLogger, setLogLevel, type LogLevel } from './logger';
 import { handleValidated, ipcSchemas } from './ipc-validator';
@@ -151,10 +152,11 @@ const externalMcpProcesses = new Map<string, ChildProcess>();
 const externalMcpProcessMeta = new Map<string, { containerized: boolean }>();
 const externalMcpRestartAttempts = new Map<string, number>();
 
-// Cache the AnthropicClient to reuse HTTP connection pooling.
-let cachedClient: AnthropicClient | null = null;
+// Cache a single active provider client to reuse HTTP connection pooling.
+let cachedClient: LLMClient | null = null;
 let cachedClientApiKey: string | null = null;
 let cachedClientModel: string | null = null;
+let cachedClientProvider: LLMProvider | null = null;
 
 // Autonomy approval tracking
 const pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>();
@@ -214,17 +216,26 @@ async function solicitorApproval(request: ApprovalRequest): Promise<ApprovalDeci
   });
 }
 
-export function getClient(apiKey: string, model: string): AnthropicClient {
-  if (cachedClient && cachedClientApiKey === apiKey && cachedClientModel === model) return cachedClient;
-  cachedClient = new AnthropicClient(apiKey, model);
+export function getClient(apiKey: string, model: string, provider: LLMProvider = getSelectedProvider()): LLMClient {
+  if (
+    cachedClient &&
+    cachedClientApiKey === apiKey &&
+    cachedClientModel === model &&
+    cachedClientProvider === provider
+  ) return cachedClient;
+  cachedClient = provider === 'gemini'
+    ? new GeminiClient(apiKey, model)
+    : new AnthropicClient(apiKey, model);
   cachedClientApiKey = apiKey;
   cachedClientModel = model;
+  cachedClientProvider = provider;
   return cachedClient;
 }
 
 const CHAT_TAB_STATE_KEY: keyof ClawdiaStoreSchema = 'chat_tab_state';
 const CONNECTION_WARMUP_TARGETS = [
   'https://api.anthropic.com/',
+  'https://generativelanguage.googleapis.com/',
   'https://google.serper.dev/',
 ];
 
@@ -240,8 +251,23 @@ export function getAnthropicApiKey(): string {
   return ((store.get('anthropicApiKey') as string | undefined) ?? '').trim();
 }
 
+export function getGeminiApiKey(): string {
+  return ((store.get('geminiApiKey') as string | undefined) ?? '').trim();
+}
+
+export function getSelectedProvider(): LLMProvider {
+  return ((store.get('selectedProvider') as LLMProvider | undefined) || DEFAULT_PROVIDER);
+}
+
+export function getProviderApiKey(provider: LLMProvider): string {
+  return provider === 'gemini' ? getGeminiApiKey() : getAnthropicApiKey();
+}
+
 export function getSelectedModel(): string {
-  return ((store.get('selectedModel') as string) || DEFAULT_MODEL);
+  const configured = (store.get('selectedModel') as string) || DEFAULT_MODEL;
+  const provider = getSelectedProvider();
+  if (getModelProvider(configured) === provider) return configured;
+  return getModelsForProvider(provider)[0]?.id || DEFAULT_MODEL;
 }
 
 function getMaskedAnthropicApiKey(): string {
@@ -249,6 +275,13 @@ function getMaskedAnthropicApiKey(): string {
   if (!key) return '';
   const suffix = key.slice(-4);
   return `sk-ant-...${suffix}`;
+}
+
+function getMaskedGeminiApiKey(): string {
+  const key = getGeminiApiKey();
+  if (!key) return '';
+  const suffix = key.slice(-4);
+  return `AIza...${suffix}`;
 }
 
 function sanitizeChatTabState(input: unknown): ChatTabState {
@@ -760,8 +793,25 @@ async function warmAnthropicMessagesConnection(apiKey: string): Promise<void> {
   }
 }
 
+async function warmGeminiConnection(apiKey: string): Promise<void> {
+  const key = apiKey.trim();
+  if (!key) return;
+  try {
+    await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(6000),
+    });
+  } catch {
+    // Connection warmup is best effort.
+  }
+}
+
 runMigrations(store);
-log.info(`[STARTUP] storedModel=${(store.get('selectedModel') as string) || '(none)'} | effectiveModel=${getSelectedModel()}`);
+log.info(
+  `[STARTUP] storedProvider=${(store.get('selectedProvider') as string) || '(none)'} | ` +
+  `effectiveProvider=${getSelectedProvider()} | ` +
+  `storedModel=${(store.get('selectedModel') as string) || '(none)'} | effectiveModel=${getSelectedModel()}`
+);
 const capabilityFlags = getCapabilityPlatformFlags();
 log.info(
   `[CapabilityPlatform] enabled=${capabilityFlags.enabled} cohort=${capabilityFlags.cohort} ` +
@@ -825,6 +875,59 @@ async function validateAnthropicApiKey(key: string, model?: string): Promise<{ v
   }
 }
 
+async function validateGeminiApiKey(key: string, model?: string): Promise<{ valid: boolean; error?: string }> {
+  const normalized = key.trim();
+  if (!normalized) {
+    return { valid: false, error: 'API key is required.' };
+  }
+
+  const providerModels = getModelsForProvider('gemini');
+  const fallbackModel = providerModels[0]?.id || 'gemini-2.5-flash';
+  const validationModel = model && getModelProvider(model) === 'gemini' ? model : fallbackModel;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(validationModel)}:generateContent?key=${encodeURIComponent(normalized)}`;
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: 'hi' }] }],
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (response.ok || response.status === 200) {
+      return { valid: true };
+    }
+
+    let payload: any = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      return { valid: false, error: 'Invalid Gemini API key or missing permissions.' };
+    }
+    return {
+      valid: false,
+      error: payload?.error?.message || 'Validation failed.',
+    };
+  } catch {
+    return { valid: false, error: 'Could not reach Gemini API. Check your internet connection.' };
+  }
+}
+
+async function validateProviderApiKey(
+  provider: LLMProvider,
+  key: string,
+  model?: string,
+): Promise<{ valid: boolean; error?: string }> {
+  if (provider === 'gemini') return validateGeminiApiKey(key, model);
+  return validateAnthropicApiKey(key, model);
+}
+
 function showWindow(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (process.platform !== 'linux') {
@@ -851,7 +954,7 @@ function initTelegramIfEnabled(): void {
   const token = (store.get('telegramBotToken') as string | undefined)?.trim();
   if (!enabled || !token) return;
   startTelegramBot(token, {
-    getApiKey: getAnthropicApiKey,
+    getApiKey: () => getProviderApiKey(getSelectedProvider()),
     getSelectedModel,
     getClient,
     conversationManager,
@@ -1132,7 +1235,7 @@ function createWindow(): void {
     dashboardExecutor.start();
 
     // Async: collect ambient data + generate insights via Haiku (with persistence)
-    const dashApiKey = getAnthropicApiKey();
+    const dashApiKey = getProviderApiKey(getSelectedProvider());
     if (dashApiKey) {
       void (async () => {
         try {
@@ -1185,7 +1288,7 @@ function createWindow(): void {
             }
 
             // Haiku call for fresh insights
-            const dashClient = getClient(dashApiKey, getSelectedModel());
+            const dashClient = getClient(dashApiKey, getSelectedModel(), getSelectedProvider());
             let memCtx = '';
             try { memCtx = userMemory?.getPromptContext(600) || ''; } catch { /* db may not be ready */ }
 
@@ -1306,16 +1409,17 @@ function setupIpcHandlers(): void {
     const { conversationId, message, images, documents, messageId } = payload;
     if (!mainWindow) return { error: 'No window' };
 
-    const apiKey = getAnthropicApiKey();
+    const provider = getSelectedProvider();
+    const apiKey = getProviderApiKey(provider);
     if (!apiKey) {
       mainWindow.webContents.send(IPC_EVENTS.CHAT_THINKING, '');
-      mainWindow.webContents.send(IPC_EVENTS.CHAT_ERROR, { error: 'No API key configured' });
+      mainWindow.webContents.send(IPC_EVENTS.CHAT_ERROR, { error: `No ${provider} API key configured` });
       return { error: 'No API key' };
     }
 
     const model = getSelectedModel();
-    log.info(`[CHAT_SEND] selectedModel=${model}`);
-    const client = getClient(apiKey, model);
+    log.info(`[CHAT_SEND] provider=${provider} selectedModel=${model}`);
+    const client = getClient(apiKey, model, provider);
     const win = mainWindow;
 
     try {
@@ -1392,32 +1496,76 @@ function setupIpcHandlers(): void {
     return { success: true };
   });
 
-  handleValidated(IPC.API_KEY_GET, ipcSchemas[IPC.API_KEY_GET], async () => getAnthropicApiKey());
+  handleValidated(IPC.API_KEY_GET, ipcSchemas[IPC.API_KEY_GET], async () => {
+    const provider = getSelectedProvider();
+    return getProviderApiKey(provider);
+  });
 
   handleValidated(IPC.API_KEY_SET, ipcSchemas[IPC.API_KEY_SET], async (_event, payload) => {
     const { key } = payload;
+    const provider = payload.provider || getSelectedProvider();
+    store.set('selectedProvider', provider);
     const normalized = key.trim();
-    store.set('anthropicApiKey', normalized);
+    if (provider === 'gemini') {
+      store.set('geminiApiKey', normalized);
+      void warmGeminiConnection(normalized);
+    } else {
+      store.set('anthropicApiKey', normalized);
+      void warmAnthropicMessagesConnection(normalized);
+    }
     store.set('hasCompletedSetup', Boolean(normalized));
-    void warmAnthropicMessagesConnection(normalized);
     return { success: true };
   });
 
   handleValidated(IPC.HAS_COMPLETED_SETUP, ipcSchemas[IPC.HAS_COMPLETED_SETUP], async () => Boolean(store.get('hasCompletedSetup')));
 
   handleValidated(IPC.API_KEY_CLEAR, ipcSchemas[IPC.API_KEY_CLEAR], async () => {
-    store.set('anthropicApiKey', '');
+    const provider = getSelectedProvider();
+    if (provider === 'gemini') {
+      store.set('geminiApiKey', '');
+    } else {
+      store.set('anthropicApiKey', '');
+    }
     store.set('hasCompletedSetup', false);
     return { success: true };
   });
 
   handleValidated(IPC.API_KEY_VALIDATE, ipcSchemas[IPC.API_KEY_VALIDATE], async (_event, payload) => {
     const { key, model } = payload;
-    const result = await validateAnthropicApiKey(key, model);
+    const provider = payload.provider || getSelectedProvider();
+    const result = await validateProviderApiKey(provider, key, model);
     if (result.valid) {
-      void warmAnthropicMessagesConnection(key);
+      if (provider === 'gemini') {
+        void warmGeminiConnection(key);
+      } else {
+        void warmAnthropicMessagesConnection(key);
+      }
     }
     return result;
+  });
+
+  handleValidated(IPC.PROVIDER_GET, (ipcSchemas as any)[IPC.PROVIDER_GET], async () =>
+    (store.get('selectedProvider') as LLMProvider | undefined) || DEFAULT_PROVIDER
+  );
+
+  handleValidated(IPC.PROVIDER_SET, (ipcSchemas as any)[IPC.PROVIDER_SET], async (_event, payload) => {
+    const { provider } = payload as { provider: LLMProvider };
+    const prevProvider = getSelectedProvider();
+    store.set('selectedProvider', provider);
+    const selectedModel = getSelectedModel();
+    if (getModelProvider(selectedModel) !== provider) {
+      const fallbackModel = getModelsForProvider(provider)[0]?.id;
+      if (fallbackModel) {
+        store.set('selectedModel', fallbackModel);
+      }
+    }
+    store.set('hasCompletedSetup', Boolean(getProviderApiKey(provider)));
+    log.info(`[PROVIDER_SET] previousProvider=${prevProvider} | newProvider=${provider}`);
+    cachedClient = null;
+    cachedClientApiKey = null;
+    cachedClientModel = null;
+    cachedClientProvider = null;
+    return { success: true };
   });
 
   handleValidated(IPC.MODEL_GET, ipcSchemas[IPC.MODEL_GET], async () => (store.get('selectedModel') as string) || DEFAULT_MODEL);
@@ -1425,12 +1573,18 @@ function setupIpcHandlers(): void {
   handleValidated(IPC.MODEL_SET, ipcSchemas[IPC.MODEL_SET], async (_event, payload) => {
     const { model } = payload;
     const previousModel = (store.get('selectedModel') as string) || DEFAULT_MODEL;
+    const modelProvider = getModelProvider(model);
     store.set('selectedModel', model);
-    log.info(`[MODEL_SET] previousModel=${previousModel} | newModel=${model}`);
+    if (getSelectedProvider() !== modelProvider) {
+      store.set('selectedProvider', modelProvider);
+      store.set('hasCompletedSetup', Boolean(getProviderApiKey(modelProvider)));
+    }
+    log.info(`[MODEL_SET] previousModel=${previousModel} | newModel=${model} | modelProvider=${modelProvider} | selectedProvider=${getSelectedProvider()}`);
     // Invalidate cached client so next request uses the new model.
     cachedClient = null;
     cachedClientApiKey = null;
     cachedClientModel = null;
+    cachedClientProvider = null;
     return { success: true };
   });
 
@@ -1498,10 +1652,13 @@ function setupIpcHandlers(): void {
   });
 
   handleValidated(IPC.SETTINGS_GET, ipcSchemas[IPC.SETTINGS_GET], async () => ({
+    selected_provider: getSelectedProvider(),
     anthropic_api_key: getMaskedAnthropicApiKey(),
     anthropic_key_masked: getMaskedAnthropicApiKey(),
+    gemini_api_key: getMaskedGeminiApiKey(),
+    gemini_key_masked: getMaskedGeminiApiKey(),
     has_completed_setup: Boolean(store.get('hasCompletedSetup')),
-    selected_model: (store.get('selectedModel') as string) || DEFAULT_MODEL,
+    selected_model: getSelectedModel(),
     serper_api_key: store.get('serper_api_key') ? '••••••••' : '',
     serpapi_api_key: store.get('serpapi_api_key') ? '••••••••' : '',
     bing_api_key: store.get('bing_api_key') ? '••••••••' : '',
@@ -1514,8 +1671,31 @@ function setupIpcHandlers(): void {
     if (key === 'anthropic_api_key' || key === 'anthropicApiKey') {
       const normalized = String(value ?? '').trim();
       store.set('anthropicApiKey', normalized);
-      store.set('hasCompletedSetup', Boolean(normalized));
       void warmAnthropicMessagesConnection(normalized);
+      if (getSelectedProvider() === 'anthropic') {
+        store.set('hasCompletedSetup', Boolean(normalized));
+      }
+      return { success: true };
+    }
+    if (key === 'gemini_api_key' || key === 'geminiApiKey') {
+      const normalized = String(value ?? '').trim();
+      store.set('geminiApiKey', normalized);
+      void warmGeminiConnection(normalized);
+      if (getSelectedProvider() === 'gemini') {
+        store.set('hasCompletedSetup', Boolean(normalized));
+      }
+      return { success: true };
+    }
+    if (key === 'selectedProvider') {
+      const provider = String(value || DEFAULT_PROVIDER) as LLMProvider;
+      store.set('selectedProvider', provider);
+      const selectedModel = getSelectedModel();
+      if (getModelProvider(selectedModel) !== provider) {
+        const fallbackModel = getModelsForProvider(provider)[0]?.id;
+        if (fallbackModel) store.set('selectedModel', fallbackModel);
+      }
+      const hasKey = Boolean(getProviderApiKey(provider));
+      store.set('hasCompletedSetup', hasKey);
       return { success: true };
     }
     store.set(key as keyof ClawdiaStoreSchema, value as any);
@@ -1966,13 +2146,13 @@ if (!gotTheLock) {
     }
 
     initHeadlessRunner({
-      getApiKey: () => getAnthropicApiKey() || '',
-      getClient: (key, mod) => getClient(key, mod),
+      getApiKey: () => getProviderApiKey(getSelectedProvider()) || '',
+      getClient: (key, mod) => getClient(key, mod, getSelectedProvider()),
       getDefaultModel: () => getSelectedModel(),
       requestApproval: solicitorApproval,
     });
     taskScheduler = new TaskScheduler({
-      getApiKey: getAnthropicApiKey,
+      getApiKey: () => getProviderApiKey(getSelectedProvider()),
       getSelectedModel,
       lastMessageGetter: () => lastMessageTimestamp,
       getMainWindow: () => mainWindow,

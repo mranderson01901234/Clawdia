@@ -9,7 +9,7 @@
 import { randomUUID } from 'crypto';
 import { ToolLoop } from './tool-loop';
 import { ConversationManager } from './conversation';
-import { AnthropicClient } from './client';
+import type { LLMClient } from './client';
 import { maybeExtractMemories, flushBeforePrune } from '../learning';
 import { incrementSessionMessageCount } from '../dashboard/persistence';
 import { usageTracker } from '../usage-tracker';
@@ -26,8 +26,8 @@ export interface ChatPipelineOptions {
   messageId?: string;
   /** The emitter (BrowserWindow wrapper). */
   emitter: ToolLoopEmitter;
-  /** Pre-built AnthropicClient instance. */
-  client: AnthropicClient;
+  /** Pre-built provider client instance. */
+  client: LLMClient;
   /** The ConversationManager instance. */
   conversationManager: ConversationManager;
   /** Optional image attachments. */

@@ -166,12 +166,18 @@ async function init(): Promise<void> {
   await ensureLandingTab();
 
   try {
+    appState.currentSelectedProvider = await window.api.getSelectedProvider();
+  } catch {
+    // Keep default provider from state.
+  }
+
+  try {
     appState.currentSelectedModel = await window.api.getSelectedModel();
   } catch {
     // Keep default model from state.
   }
-  console.log(`[Renderer:Init] loadedModel=${appState.currentSelectedModel}`);
-  syncAllModelSelects(appState.currentSelectedModel);
+  console.log(`[Renderer:Init] loadedProvider=${appState.currentSelectedProvider} loadedModel=${appState.currentSelectedModel}`);
+  syncAllModelSelects(appState.currentSelectedModel, appState.currentSelectedProvider);
 
   const hasCompletedSetup = await window.api.hasCompletedSetup();
   if (!hasCompletedSetup) {

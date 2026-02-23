@@ -1,6 +1,6 @@
-import { CLAUDE_MODELS } from '../../shared/models';
+import { PROVIDER_MODEL_OPTIONS, SUPPORTED_PROVIDERS, type LLMProvider } from '../../shared/models';
 import { escapeHtml } from './markdown';
-import { appState, elements } from './state';
+import { ANTHROPIC_CONSOLE_URL, GEMINI_CONSOLE_URL, appState, elements } from './state';
 import { hideThinking, setStreaming } from './stream';
 import { setSetupMode } from './setup';
 import { initAccountsUI, loadAccountsList } from './accounts-ui';
@@ -22,6 +22,23 @@ const CAPABILITY_FLAG_INPUTS: Array<{ id: string; key: keyof CapabilityPlatformF
   { id: 'cap-flag-container-execution', key: 'containerExecution' },
   { id: 'cap-flag-containerize-mcp', key: 'containerizeMcpServers' },
 ];
+
+const PROVIDER_LABEL: Record<LLMProvider, string> = {
+  anthropic: 'Anthropic',
+  gemini: 'Gemini',
+};
+
+function getProviderModels(provider: LLMProvider) {
+  return PROVIDER_MODEL_OPTIONS.filter((m) => m.provider === provider);
+}
+
+function getProviderConsoleUrl(provider: LLMProvider): string {
+  return provider === 'gemini' ? GEMINI_CONSOLE_URL : ANTHROPIC_CONSOLE_URL;
+}
+
+function getProviderKeyPlaceholder(provider: LLMProvider): string {
+  return provider === 'gemini' ? 'AIza...' : 'sk-ant-...';
+}
 
 export function initSettings(): void {
   initAccountsUI();
@@ -66,7 +83,7 @@ export function initSettings(): void {
     setChangeKeyError(null);
 
     try {
-      const result = await validateAndPersistAnthropicKey(nextKey);
+      const result = await validateAndPersistProviderKey(nextKey);
       if (!result.valid) {
         setChangeKeyError(result.error || 'Invalid API key. Please check and try again.');
         return;
@@ -74,7 +91,7 @@ export function initSettings(): void {
 
       elements.saveChangedApiKeyBtn.textContent = 'Saved';
       const settings = await window.api.getSettings();
-      elements.settingsApiKeyMasked.textContent = settings.anthropic_key_masked || settings.anthropic_api_key || 'Configured';
+      elements.settingsApiKeyMasked.textContent = resolveMaskedProviderKey(settings) || 'Configured';
       elements.changeApiKeyForm.classList.add('hidden');
       elements.changeApiKeyInput.value = '';
       elements.changeApiKeyInput.type = 'password';
@@ -131,6 +148,14 @@ export function initSettings(): void {
     void selectModel(elements.settingsModelSelect.value);
   });
 
+  elements.settingsProviderSelect.addEventListener('change', () => {
+    void selectProvider(elements.settingsProviderSelect.value as LLMProvider);
+  });
+
+  elements.setupProviderSelect.addEventListener('change', () => {
+    void selectProvider(elements.setupProviderSelect.value as LLMProvider);
+  });
+
   elements.setupModelSelect.addEventListener('change', () => {
     appState.currentSelectedModel = elements.setupModelSelect.value;
   });
@@ -179,15 +204,36 @@ function setChangeKeyError(message: string | null): void {
 }
 
 function getShortModelLabel(modelId: string): string {
-  const full = CLAUDE_MODELS.find((m) => m.id === modelId)?.label || modelId;
-  return full.replace(/^Claude\s+/, '');
+  const full = PROVIDER_MODEL_OPTIONS.find((m) => m.id === modelId)?.label || modelId;
+  return full.replace(/^(Claude|Gemini)\s+/, '');
 }
 
-/** Populate a <select> element with options from CLAUDE_MODELS. */
-function populateModelSelect(select: HTMLSelectElement): void {
-  if (select.options.length === CLAUDE_MODELS.length) return; // already populated
+function resolveMaskedProviderKey(settings: any): string {
+  if (appState.currentSelectedProvider === 'gemini') {
+    return settings.gemini_key_masked || settings.gemini_api_key || '';
+  }
+  return settings.anthropic_key_masked || settings.anthropic_api_key || '';
+}
+
+function syncProviderUi(provider: LLMProvider): void {
+  const providerLabel = PROVIDER_LABEL[provider];
+  elements.setupProviderMessage.textContent = `Enter your ${providerLabel} API key to get started. Your key is stored locally and never leaves your machine.`;
+  elements.setupGetKeyLinkBtn.textContent =
+    provider === 'gemini'
+      ? 'Get an API key at aistudio.google.com'
+      : 'Get an API key at console.anthropic.com';
+  elements.setupApiKeyInput.placeholder = getProviderKeyPlaceholder(provider);
+  elements.changeApiKeyInput.placeholder = getProviderKeyPlaceholder(provider);
+  elements.settingsProviderKeyLink.dataset.url = getProviderConsoleUrl(provider);
+  elements.settingsProviderSelect.value = provider;
+  elements.setupProviderSelect.value = provider;
+}
+
+/** Populate a <select> element with options for the selected provider. */
+function populateModelSelect(select: HTMLSelectElement, provider: LLMProvider): void {
+  const models = getProviderModels(provider);
   select.innerHTML = '';
-  for (const model of CLAUDE_MODELS) {
+  for (const model of models) {
     const opt = document.createElement('option');
     opt.value = model.id;
     opt.textContent = model.label;
@@ -195,9 +241,10 @@ function populateModelSelect(select: HTMLSelectElement): void {
   }
 }
 
-export function syncAllModelSelects(modelId: string): void {
-  populateModelSelect(elements.settingsModelSelect);
-  populateModelSelect(elements.setupModelSelect);
+export function syncAllModelSelects(modelId: string, provider: LLMProvider = appState.currentSelectedProvider): void {
+  syncProviderUi(provider);
+  populateModelSelect(elements.settingsModelSelect, provider);
+  populateModelSelect(elements.setupModelSelect, provider);
   elements.settingsModelSelect.value = modelId;
   elements.setupModelSelect.value = modelId;
   elements.modelPickerLabel.textContent = getShortModelLabel(modelId);
@@ -208,12 +255,36 @@ export async function selectModel(modelId: string): Promise<void> {
   console.log(`[IPC:Renderer→Main] selectModel=${modelId}`);
   appState.currentSelectedModel = modelId;
   await window.api.setSelectedModel(modelId);
-  syncAllModelSelects(modelId);
+  syncAllModelSelects(modelId, appState.currentSelectedProvider);
+}
+
+export async function selectProvider(provider: LLMProvider, syncModel = true): Promise<void> {
+  if (!SUPPORTED_PROVIDERS.includes(provider)) return;
+  appState.currentSelectedProvider = provider;
+  await window.api.setSelectedProvider(provider);
+
+  const models = getProviderModels(provider);
+  const modelStillValid = models.some((m) => m.id === appState.currentSelectedModel);
+  const nextModel = modelStillValid ? appState.currentSelectedModel : (models[0]?.id || appState.currentSelectedModel);
+
+  syncAllModelSelects(nextModel, provider);
+  if (syncModel) {
+    await window.api.setSelectedModel(nextModel);
+    appState.currentSelectedModel = nextModel;
+  }
+
+  try {
+    const settings = await window.api.getSettings();
+    elements.settingsApiKeyMasked.textContent = resolveMaskedProviderKey(settings) || 'Not configured';
+  } catch {
+    // Ignore settings refresh failures.
+  }
 }
 
 function renderModelPickerList(): void {
   elements.modelPickerList.innerHTML = '';
-  for (const model of CLAUDE_MODELS) {
+  const models = getProviderModels(appState.currentSelectedProvider);
+  for (const model of models) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `model-picker-item${model.id === appState.currentSelectedModel ? ' active' : ''}`;
@@ -259,11 +330,19 @@ export async function loadSettingsView(): Promise<void> {
 
   try {
     const settings = await window.api.getSettings();
-    elements.settingsApiKeyMasked.textContent = settings.anthropic_key_masked || settings.anthropic_api_key || 'Not configured';
+    const selectedProvider = (settings.selected_provider || appState.currentSelectedProvider) as LLMProvider;
+    appState.currentSelectedProvider = selectedProvider;
+    syncProviderUi(selectedProvider);
+    elements.settingsApiKeyMasked.textContent = resolveMaskedProviderKey(settings) || 'Not configured';
     elements.searchBackendSelect.value = settings.search_backend || 'serper';
-    if (settings.selected_model) {
-      appState.currentSelectedModel = settings.selected_model;
-      syncAllModelSelects(appState.currentSelectedModel);
+    const providerModels = getProviderModels(selectedProvider);
+    const configuredModel = settings.selected_model as string | undefined;
+    const initialModel = providerModels.some((m) => m.id === configuredModel)
+      ? configuredModel
+      : (providerModels[0]?.id || appState.currentSelectedModel);
+    if (initialModel) {
+      appState.currentSelectedModel = initialModel;
+      syncAllModelSelects(initialModel, selectedProvider);
     }
     elements.changeApiKeyForm.classList.add('hidden');
     elements.changeApiKeyInput.value = '';
@@ -279,18 +358,18 @@ export async function loadSettingsView(): Promise<void> {
   }
 }
 
-export async function validateAndPersistAnthropicKey(key: string): Promise<{ valid: boolean; error?: string }> {
+export async function validateAndPersistProviderKey(key: string): Promise<{ valid: boolean; error?: string }> {
   const normalized = key.trim();
   if (!normalized) {
     return { valid: false, error: 'Please enter an API key.' };
   }
 
-  const validation = await window.api.validateApiKey(normalized);
+  const validation = await window.api.validateApiKey(normalized, appState.currentSelectedProvider);
   if (!validation.valid) {
     return validation;
   }
 
-  await window.api.setApiKey(normalized);
+  await window.api.setApiKey(normalized, appState.currentSelectedProvider);
   return { valid: true };
 }
 

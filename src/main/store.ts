@@ -3,7 +3,7 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import { homedir } from 'os';
 import * as path from 'path';
-import { DEFAULT_MODEL } from '../shared/models';
+import { DEFAULT_MODEL, DEFAULT_PROVIDER, type LLMProvider } from '../shared/models';
 import type { UserAccount } from '../shared/accounts';
 import type { AutonomyMode } from '../shared/autonomy';
 import type { CapabilityPlatformFlags, MCPServerConfig } from '../shared/types';
@@ -52,6 +52,8 @@ export const DEFAULT_AMBIENT_SETTINGS: AmbientSettings = {
 export interface ClawdiaStoreSchema {
   schemaVersion: number;
   anthropicApiKey: string;
+  geminiApiKey?: string;
+  selectedProvider?: LLMProvider;
   hasCompletedSetup: boolean;
   selectedModel: string;
   serper_api_key?: string;
@@ -91,7 +93,7 @@ export interface ClawdiaStoreSchema {
 // ============================================================================
 
 /** Increment this every time the store schema changes. */
-export const CURRENT_SCHEMA_VERSION = 6;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 export interface Migration {
   version: number;
@@ -171,6 +173,27 @@ export const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 7,
+    description: 'Initialize selectedProvider and geminiApiKey',
+    migrate: (s) => {
+      const selectedProvider = (s.get('selectedProvider') as LLMProvider | undefined) || DEFAULT_PROVIDER;
+      if (!s.get('selectedProvider')) {
+        s.set('selectedProvider', selectedProvider);
+      }
+
+      if (s.get('geminiApiKey') === undefined) {
+        s.set('geminiApiKey', '');
+      }
+
+      const anthKey = ((s.get('anthropicApiKey') as string | undefined) || '').trim();
+      const gemKey = ((s.get('geminiApiKey') as string | undefined) || '').trim();
+      const hasKey = selectedProvider === 'gemini' ? Boolean(gemKey) : Boolean(anthKey);
+      if (s.get('hasCompletedSetup') !== hasKey) {
+        s.set('hasCompletedSetup', hasKey);
+      }
+    },
+  },
 ];
 
 // ============================================================================
@@ -221,6 +244,8 @@ export const store = new Store<ClawdiaStoreSchema>({
   defaults: {
     schemaVersion: 0,
     anthropicApiKey: '',
+    geminiApiKey: '',
+    selectedProvider: DEFAULT_PROVIDER,
     hasCompletedSetup: false,
     selectedModel: DEFAULT_MODEL,
     search_backend: 'serper',

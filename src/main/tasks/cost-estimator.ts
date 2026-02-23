@@ -1,5 +1,5 @@
 
-import { getModelConfig, resolveModelId } from '../../shared/models';
+import { getModelConfig, getModelProvider, resolveModelId } from '../../shared/models';
 import type { PersistentTask, TaskExecutor } from '../../shared/task-types';
 
 /**
@@ -9,7 +9,9 @@ import type { PersistentTask, TaskExecutor } from '../../shared/task-types';
 export function estimateFullRunCost(task: PersistentTask): number {
     const avgInputTokens = 20_000;
     const avgOutputTokens = 4_000;
-    const modelId = resolveModelId(task.model || 'sonnet');
+    const modelId = task.model
+        ? resolveModelId(task.model, getModelProvider(task.model))
+        : resolveModelId('sonnet');
     const config = getModelConfig(modelId);
     if (!config) return 0.04;
 

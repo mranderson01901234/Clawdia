@@ -502,6 +502,7 @@ export const LOCAL_TOOL_DEFINITIONS: LocalToolDefinition[] = [
         },
         structured_data: {
           type: 'array',
+          items: { type: 'object' },
           description: 'Optional structured data for xlsx — array of objects [{col: val}] or array of arrays [[header1, header2], [val1, val2]].',
         },
         title: {

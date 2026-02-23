@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { IPC, IPC_EVENTS } from '../shared/ipc-channels';
-import { DEFAULT_MODEL } from '../shared/models';
+import { DEFAULT_MODEL, DEFAULT_PROVIDER, type LLMProvider } from '../shared/models';
 import {
   BrowserTabInfo,
   ImageAttachment,
@@ -333,16 +333,18 @@ const api = {
   // -------------------------------------------------------------------------
   getApiKey: () => invokeChecked(IPC.API_KEY_GET),
 
-  setApiKey: (key: string) => invokeChecked(IPC.API_KEY_SET, { key }),
+  setApiKey: (key: string, provider?: LLMProvider) => invokeChecked(IPC.API_KEY_SET, { key, provider }),
 
   hasCompletedSetup: () => invokeChecked(IPC.HAS_COMPLETED_SETUP),
 
   clearApiKey: () => invokeChecked(IPC.API_KEY_CLEAR),
 
-  validateApiKey: async (key: string) => {
+  validateApiKey: async (key: string, provider?: LLMProvider) => {
     const model = await invokeChecked(IPC.MODEL_GET);
     const safeModel = typeof model === 'string' && model.trim() ? model : DEFAULT_MODEL;
-    return invokeChecked(IPC.API_KEY_VALIDATE, { key, model: safeModel });
+    const selectedProvider = provider ?? await invokeChecked(IPC.PROVIDER_GET);
+    const safeProvider = (typeof selectedProvider === 'string' && selectedProvider.trim() ? selectedProvider : DEFAULT_PROVIDER) as LLMProvider;
+    return invokeChecked(IPC.API_KEY_VALIDATE, { key, model: safeModel, provider: safeProvider });
   },
 
   getSettings: () => invokeChecked(IPC.SETTINGS_GET),
@@ -359,7 +361,15 @@ const api = {
 
   setSelectedModel: (model: string) => invokeChecked(IPC.MODEL_SET, { model }),
 
-  validateApiKeyWithModel: (key: string, model: string) => invokeChecked(IPC.API_KEY_VALIDATE, { key, model }),
+  getSelectedProvider: () => invokeChecked(IPC.PROVIDER_GET),
+
+  setSelectedProvider: (provider: LLMProvider) => invokeChecked(IPC.PROVIDER_SET, { provider }),
+
+  validateApiKeyWithModel: async (key: string, model: string, provider?: LLMProvider) => {
+    const selectedProvider = provider ?? await invokeChecked(IPC.PROVIDER_GET);
+    const safeProvider = (typeof selectedProvider === 'string' && selectedProvider.trim() ? selectedProvider : DEFAULT_PROVIDER) as LLMProvider;
+    return invokeChecked(IPC.API_KEY_VALIDATE, { key, model, provider: safeProvider });
+  },
 
   // -------------------------------------------------------------------------
   // Window

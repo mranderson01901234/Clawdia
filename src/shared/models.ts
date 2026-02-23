@@ -1,10 +1,12 @@
 // ============================================================================
-// CLAUDE MODEL DEFINITIONS
+// LLM MODEL DEFINITIONS
 // ============================================================================
 
 export type ModelTier = 'opus' | 'sonnet' | 'haiku';
+export type LLMProvider = 'anthropic' | 'gemini';
 
 export interface ModelConfig {
+  provider: LLMProvider;
   id: string;
   name: string;
   tier: ModelTier;
@@ -26,12 +28,18 @@ export interface ClaudeModelOption {
   expensive?: boolean;
 }
 
+export interface ProviderModelOption extends ClaudeModelOption {
+  provider: LLMProvider;
+}
+
 // ============================================================================
 // MODEL REGISTRY — current supported models
 // ============================================================================
 
 export const MODEL_CONFIGS: readonly ModelConfig[] = [
+  // Anthropic
   {
+    provider: 'anthropic',
     id: 'claude-opus-4-6',
     name: 'Claude Opus 4.6',
     tier: 'opus',
@@ -46,6 +54,7 @@ export const MODEL_CONFIGS: readonly ModelConfig[] = [
     prefillSupported: false,
   },
   {
+    provider: 'anthropic',
     id: 'claude-opus-4-5-20250929',
     name: 'Claude Opus 4.5',
     tier: 'opus',
@@ -60,6 +69,7 @@ export const MODEL_CONFIGS: readonly ModelConfig[] = [
     prefillSupported: true,
   },
   {
+    provider: 'anthropic',
     id: 'claude-sonnet-4-5-20250929',
     name: 'Claude Sonnet 4.5',
     tier: 'sonnet',
@@ -74,6 +84,7 @@ export const MODEL_CONFIGS: readonly ModelConfig[] = [
     prefillSupported: true,
   },
   {
+    provider: 'anthropic',
     id: 'claude-opus-4-20250514',
     name: 'Claude Opus 4',
     tier: 'opus',
@@ -88,6 +99,7 @@ export const MODEL_CONFIGS: readonly ModelConfig[] = [
     prefillSupported: true,
   },
   {
+    provider: 'anthropic',
     id: 'claude-sonnet-4-20250514',
     name: 'Claude Sonnet 4',
     tier: 'sonnet',
@@ -102,6 +114,7 @@ export const MODEL_CONFIGS: readonly ModelConfig[] = [
     prefillSupported: true,
   },
   {
+    provider: 'anthropic',
     id: 'claude-haiku-4-5-20251001',
     name: 'Claude Haiku 4.5',
     tier: 'haiku',
@@ -116,6 +129,7 @@ export const MODEL_CONFIGS: readonly ModelConfig[] = [
     prefillSupported: true,
   },
   {
+    provider: 'anthropic',
     id: 'claude-3-5-haiku-20241022',
     name: 'Claude Haiku 3.5',
     tier: 'haiku',
@@ -130,6 +144,7 @@ export const MODEL_CONFIGS: readonly ModelConfig[] = [
     prefillSupported: true,
   },
   {
+    provider: 'anthropic',
     id: 'claude-3-haiku-20240307',
     name: 'Claude Haiku 3',
     tier: 'haiku',
@@ -143,15 +158,73 @@ export const MODEL_CONFIGS: readonly ModelConfig[] = [
     supportsFastMode: false,
     prefillSupported: true,
   },
+
+  // Gemini
+  {
+    provider: 'gemini',
+    id: 'gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro',
+    tier: 'opus',
+    inputCostPerMTok: 2.5,
+    outputCostPerMTok: 10,
+    cacheReadCostPerMTok: 0,
+    maxOutputTokens: 65_536,
+    contextWindow: 1_000_000,
+    supportsAdaptiveThinking: false,
+    supportsCompaction: false,
+    supportsFastMode: false,
+    prefillSupported: false,
+  },
+  {
+    provider: 'gemini',
+    id: 'gemini-2.5-flash',
+    name: 'Gemini 2.5 Flash',
+    tier: 'sonnet',
+    inputCostPerMTok: 0.3,
+    outputCostPerMTok: 2.5,
+    cacheReadCostPerMTok: 0,
+    maxOutputTokens: 65_536,
+    contextWindow: 1_000_000,
+    supportsAdaptiveThinking: false,
+    supportsCompaction: false,
+    supportsFastMode: true,
+    prefillSupported: false,
+  },
+  {
+    provider: 'gemini',
+    id: 'gemini-2.5-flash-lite',
+    name: 'Gemini 2.5 Flash Lite',
+    tier: 'haiku',
+    inputCostPerMTok: 0.1,
+    outputCostPerMTok: 0.4,
+    cacheReadCostPerMTok: 0,
+    maxOutputTokens: 65_536,
+    contextWindow: 1_000_000,
+    supportsAdaptiveThinking: false,
+    supportsCompaction: false,
+    supportsFastMode: true,
+    prefillSupported: false,
+  },
 ];
 
 /** Backwards-compatible CLAUDE_MODELS array for UI dropdowns and IPC validation */
-export const CLAUDE_MODELS: readonly ClaudeModelOption[] = MODEL_CONFIGS.map((m) => ({
+export const CLAUDE_MODELS: readonly ClaudeModelOption[] = MODEL_CONFIGS
+  .filter((m) => m.provider === 'anthropic')
+  .map((m) => ({
+    id: m.id,
+    label: m.name,
+    expensive: m.tier === 'opus' ? true : undefined,
+  }));
+
+export const PROVIDER_MODEL_OPTIONS: readonly ProviderModelOption[] = MODEL_CONFIGS.map((m) => ({
+  provider: m.provider,
   id: m.id,
   label: m.name,
   expensive: m.tier === 'opus' ? true : undefined,
 }));
 
+export const SUPPORTED_PROVIDERS: readonly LLMProvider[] = ['anthropic', 'gemini'];
+export const DEFAULT_PROVIDER: LLMProvider = 'anthropic';
 export const DEFAULT_MODEL = 'claude-sonnet-4-5-20250929';
 
 export function getModelLabel(modelId: string): string {
@@ -166,20 +239,42 @@ export function getModelTier(modelId: string): ModelTier {
   return MODEL_CONFIGS.find((m) => m.id === modelId)?.tier ?? 'sonnet';
 }
 
+export function getModelProvider(modelId: string): LLMProvider {
+  const exact = MODEL_CONFIGS.find((m) => m.id === modelId)?.provider;
+  if (exact) return exact;
+  // Forward-compatible inference for model IDs not yet in registry.
+  if (/^gemini-/i.test(modelId)) return 'gemini';
+  if (/^claude-/i.test(modelId)) return 'anthropic';
+  return DEFAULT_PROVIDER;
+}
+
+export function getModelsForProvider(provider: LLMProvider): readonly ModelConfig[] {
+  return MODEL_CONFIGS.filter((m) => m.provider === provider);
+}
+
+export function isValidModelId(modelId: string): boolean {
+  return MODEL_CONFIGS.some((m) => m.id === modelId);
+}
+
 /**
  * Resolve a model identifier to a full API model ID.
  * Accepts either a full model ID (returned as-is) or a short tier name
  * like "haiku", "sonnet", "opus" (resolved to the first matching model).
  * Returns DEFAULT_MODEL if the input doesn't match anything.
  */
-export function resolveModelId(input: string): string {
+export function resolveModelId(input: string, provider: LLMProvider = DEFAULT_PROVIDER): string {
   // Already a full model ID?
   if (MODEL_CONFIGS.some((m) => m.id === input)) return input;
+  // Forward-compatible: accept provider-prefixed full IDs not yet in MODEL_CONFIGS.
+  if (/^gemini-/i.test(input) || /^claude-/i.test(input)) return input;
 
-  // Try as a tier name (e.g. "haiku" → first model with tier "haiku")
+  // Try as a tier name (e.g. "haiku" -> first model with tier "haiku")
   const tier = input.toLowerCase() as ModelTier;
-  const byTier = MODEL_CONFIGS.find((m) => m.tier === tier);
+  const byTier = MODEL_CONFIGS.find((m) => m.provider === provider && m.tier === tier);
   if (byTier) return byTier.id;
+
+  const providerDefault = MODEL_CONFIGS.find((m) => m.provider === provider);
+  if (providerDefault) return providerDefault.id;
 
   return DEFAULT_MODEL;
 }

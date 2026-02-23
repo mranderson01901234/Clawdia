@@ -246,6 +246,11 @@ const HIDDEN_XML_RE = new RegExp(
     '<function_calls>[\\s\\S]*?</function_calls>',
     '<tool_call>[\\s\\S]*?</tool_call>',
     '<invoke[\\s\\S]*?</invoke>',
+    // Unclosed blocks (during streaming) — strip from opening tag to buffer end
+    '<thinking>[\\s\\S]*$',
+    '<function_calls>[\\s\\S]*$',
+    '<tool_call>[\\s\\S]*$',
+    '<invoke[\\s\\S]*$',
     // Standalone closing tags (orphaned when opening was in a prior message)
     '</parameter>',
     '</invoke>',
@@ -257,6 +262,10 @@ const HIDDEN_XML_RE = new RegExp(
   ].join('|'),
   'g'
 );
+
+function stripHiddenXml(text: string): string {
+  return text.replace(HIDDEN_XML_RE, '');
+}
 
 /** How many chars of fullStreamBuffer we already emitted as visible text. */
 let streamVisibleEmitted = 0;
@@ -288,7 +297,13 @@ function resetStreamOutput(): void {
  * buffer first, then returns the delta since last call.
  */
 function getVisibleDelta(fullBuffer: string): string {
-  const cleaned = fullBuffer.replace(HIDDEN_XML_RE, '');
+  const cleaned = stripHiddenXml(fullBuffer);
+  // Tool-call XML can be stripped retroactively as closing tags arrive,
+  // which can make cleaned output shorter than what we previously emitted.
+  // If we don't rewind, the cursor gets stuck ahead and only tail text appears.
+  if (cleaned.length < streamVisibleEmitted) {
+    streamVisibleEmitted = cleaned.length;
+  }
   if (cleaned.length <= streamVisibleEmitted) return '';
 
   // Don't emit text that ends with a partial `<` — it could be the start
@@ -351,7 +366,27 @@ function appendStreamText(text: string): void {
 }
 
 function finalizeAssistantMessage(fullText: string): void {
-  if (!appState.streamingContainer) return;
+  const bufferedText = stripHiddenXml(appState.fullStreamBuffer);
+  const eventText = stripHiddenXml(fullText || '');
+  const finalText = (() => {
+    if (!bufferedText) return eventText;
+    if (!eventText) return bufferedText;
+    // Some providers send a short final tail in stream_end even when full text
+    // has already streamed. Prefer the longer candidate to avoid truncation.
+    return bufferedText.length >= eventText.length ? bufferedText : eventText;
+  })();
+  // Some providers/tool paths can produce no visible stream deltas
+  // (or all deltas are filtered). In that case no container was created,
+  // but we still must render the final assistant response.
+  if (!appState.streamingContainer) {
+    if (!finalText.trim()) {
+      appState.pendingStreamTextChunks = [];
+      appState.fullStreamBuffer = '';
+      resetStreamFilter();
+      return;
+    }
+    startAssistantMessage();
+  }
   if (appState.streamFlushRafId !== null) {
     window.cancelAnimationFrame(appState.streamFlushRafId);
     appState.streamFlushRafId = null;
@@ -360,7 +395,6 @@ function finalizeAssistantMessage(fullText: string): void {
   cleanupPulseLines();
   
   appState.streamingContainer.classList.remove('streaming');
-  const finalText = fullText || appState.fullStreamBuffer;
   const target = appState.streamingContainer;
   
   // Capture auto-follow intent BEFORE clearing streamingContainer so

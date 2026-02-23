@@ -1,11 +1,10 @@
-import { AnthropicClient } from '../llm/client';
+import type { LLMClient } from '../llm/client';
 import { collectMetrics } from './metrics';
 import type { HaikuDashboardResponse } from '../../shared/dashboard-types';
 import { createLogger } from '../logger';
+import { getModelProvider, resolveModelId } from '../../shared/models';
 
 const log = createLogger('dashboard-suggestions');
-const HAIKU_MODEL = 'claude-haiku-4-5-20251001';
-
 let cachedInsights: HaikuDashboardResponse | null = null;
 
 export function getCachedInsights(): HaikuDashboardResponse | null {
@@ -44,7 +43,7 @@ Rules:
 Respond with valid JSON only. No markdown, no preamble.`;
 
 export async function generateDashboardInsights(
-  client: AnthropicClient,
+  client: LLMClient,
   context: InsightsGenerationContext,
 ): Promise<HaikuDashboardResponse | null> {
   const metrics = await collectMetrics();
@@ -65,9 +64,10 @@ ${context.recentConversations ? `Recent convos: ${context.recentConversations.sl
   log.info(`[Dashboard] Insights prompt (${fullPrompt.length} chars)`);
 
   try {
+    const haikuModel = resolveModelId('haiku', getModelProvider(client.getModel()));
     const { text } = await client.complete(
       [{ role: 'user' as const, content: fullPrompt }],
-      { maxTokens: 2048, model: HAIKU_MODEL },
+      { maxTokens: 2048, model: haikuModel },
     );
 
     log.info(`[Dashboard] Haiku insights response (${text.length} chars): ${text.slice(0, 500)}`);

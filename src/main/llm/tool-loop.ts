@@ -4,7 +4,7 @@ import { homedir } from 'os';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import type { Page } from 'playwright';
-import { AnthropicClient } from './client';
+import type { LLMClient } from './client';
 import {
   Message,
   ImageAttachment,
@@ -80,7 +80,7 @@ const MAX_TOOL_LOOP_WALL_MS = 20 * 60 * 1000; // 20 minutes hard ceiling per run
  * Matches phrases like "I don't have the ability to", "I can't access your system",
  * "I'm a text-based assistant", "I cannot interact with", etc.
  */
-const CAPABILITY_DENIAL_RE = /(?:I\s+(?:don't|do\s+not|can't|cannot|am\s+(?:not\s+able|unable)\s+to)\s+(?:have\s+the\s+ability|actually\s+have|access\s+your|interact\s+with|start\s+servers|open\s+(?:a\s+)?browser|launch\s+app|control\s+(?:the|your)|browse|navigate|run\s+commands|execute)|(?:I'?m\s+(?:a\s+)?text-based|without\s+graphical\s+capabilities|terminal\s+environment\s+without|I\s+lack\s+the\s+(?:ability|capability)|I\s+am\s+unable\s+to\s+(?:access|start|open|launch|browse|interact|navigate|execute|run))|(?:I\s+need\s+to\s+(?:actually\s+)?see\s+what(?:'s|\s+is)\s+open\s+in\s+your\s+browser)|(?:can\s+you\s+tell\s+me\s+which\s+site\/page\s+you\s+want\s+me\s+to\s+verify)|(?:give\s+me\s+the\s+URL\s+so\s+I\s+can\s+review))/i;
+const CAPABILITY_DENIAL_RE = /(?:I\s+(?:don't|do\s+not|can't|cannot|am\s+(?:not\s+able|unable)\s+to)\s+(?:have\s+the\s+ability|actually\s+have|access\s+your|interact\s+with|start\s+servers|open\s+(?:a\s+)?browser|launch\s+app|control\s+(?:the|your)|browse|navigate|run\s+commands|execute)|(?:I'?m\s+(?:a\s+)?text-based|without\s+graphical\s+capabilities|terminal\s+environment\s+without|I\s+lack\s+the\s+(?:ability|capability)|I\s+am\s+unable\s+to\s+(?:access|start|open|launch|browse|interact|navigate|execute|run))|(?:I\s+need\s+to\s+(?:actually\s+)?see\s+what(?:'s|\s+is)\s+open\s+in\s+your\s+browser)|(?:can\s+you\s+tell\s+me\s+which\s+site\/page\s+you\s+want\s+me\s+to\s+verify)|(?:give\s+me\s+the\s+URL\s+so\s+I\s+can\s+review)|(?:I\s+(?:can't|cannot|am\s+unable\s+to)\s+(?:directly\s+)?access\s+your\s+(?:email|emails|inbox|account))|(?:I\s+(?:can't|cannot|am\s+unable\s+to)\s+(?:delete|remove)\s+(?:emails?|messages?)\s+(?:for\s+you|on\s+your\s+behalf)?))/i;
 import { ConversationManager } from './conversation';
 import { store } from '../store';
 // Dynamically reads from ConversationManager so runtime changes apply everywhere
@@ -948,7 +948,7 @@ function detectFabrication(responseText: string, toolCallCount: number): string 
 
 export class ToolLoop {
   private emitter: ToolLoopEmitter;
-  private client: AnthropicClient;
+  private client: LLMClient;
   private aborted = false;
   private abortController: AbortController | null = null;
   /** True if the response was streamed chunk-by-chunk to the renderer. */
@@ -996,7 +996,7 @@ export class ToolLoop {
   /** Model-aware runtime limits (populated at start of run()). */
   private limits: ModelLimits;
 
-  constructor(emitter: ToolLoopEmitter, client: AnthropicClient) {
+  constructor(emitter: ToolLoopEmitter, client: LLMClient) {
     this.emitter = emitter;
     this.client = client;
     // Pre-populate with defaults; refreshed in run() with actual model ID.
@@ -1487,6 +1487,10 @@ export class ToolLoop {
           dynamicSystemPrompt: systemDynamic,
           enableCompaction: allowContextManagement,
           enableContextEditing: allowContextManagement, // same gate as compaction for now
+          // Force at least one tool call on the first tool-intent pass.
+          // This aligns providers so action requests do not degrade to
+          // text-only refusals when tools are available.
+          forceToolUse: iteration === 0 && enriched.intent === 'tools' && tools.length > 0,
           // Speculative tool execution: start running tools as soon as the model
           // finishes streaming each tool_use block. By the time the full API
           // response arrives, fast tools (shell_exec, file_read, etc.) are already
@@ -1680,7 +1684,12 @@ export class ToolLoop {
           continue;
         }
 
-        if (responseText) {
+        // Prefer full streamed text when available. Some providers can return
+        // a truncated/suffix final text payload even though the stream emitted
+        // the complete response.
+        if (streamedFullText) {
+          finalResponseParts.push(streamedFullText);
+        } else if (responseText) {
           finalResponseParts.push(responseText);
         }
 

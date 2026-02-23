@@ -1,6 +1,6 @@
 import type { API } from '../../main/preload';
 import type { ResearchSourcePreview, DocumentMeta } from '../../shared/types';
-import { DEFAULT_MODEL } from '../../shared/models';
+import { DEFAULT_MODEL, DEFAULT_PROVIDER, type LLMProvider } from '../../shared/models';
 
 // Keep renderer access typed via preload API definition.
 declare global {
@@ -66,6 +66,7 @@ export const SAFE_MARKDOWN_RENDER_CHARS = 60000;
 export const MARKDOWN_RENDER_BUSY_TEXT = 'Rendering response...';
 export const COPY_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 export const ANTHROPIC_CONSOLE_URL = 'https://console.anthropic.com';
+export const GEMINI_CONSOLE_URL = 'https://aistudio.google.com/app/apikey';
 
 export const MAX_ATTACHMENTS = 5;
 export const MAX_IMAGE_SIZE = 20 * 1024 * 1024;
@@ -149,6 +150,7 @@ export const appState = {
   hasInitializedChatShell: false,
   isSetupMode: false,
   isValidatingSetupKey: false,
+  currentSelectedProvider: DEFAULT_PROVIDER as LLMProvider,
   currentSelectedModel: DEFAULT_MODEL,
   pendingAttachments: [] as PendingImage[],
   pendingDocuments: [] as PendingDocument[],
@@ -169,6 +171,8 @@ export const elements = {} as {
   tokenStatsEl: HTMLDivElement;
   setupView: HTMLDivElement;
   setupApiKeyInput: HTMLInputElement;
+  setupProviderMessage: HTMLParagraphElement;
+  setupProviderSelect: HTMLSelectElement;
   setupToggleVisibilityBtn: HTMLButtonElement;
   setupSaveKeyBtn: HTMLButtonElement;
   setupSaveKeyText: HTMLSpanElement;
@@ -187,6 +191,7 @@ export const elements = {} as {
   settingsView: HTMLDivElement;
   settingsBody: HTMLDivElement;
   settingsApiKeyMasked: HTMLDivElement;
+  settingsProviderKeyLink: HTMLButtonElement;
   changeApiKeyBtn: HTMLButtonElement;
   removeApiKeyBtn: HTMLButtonElement;
   changeApiKeyForm: HTMLDivElement;
@@ -200,6 +205,7 @@ export const elements = {} as {
   bingKeyInput: HTMLInputElement;
   searchBackendSelect: HTMLSelectElement;
   saveSettingsBtn: HTMLElement;
+  settingsProviderSelect: HTMLSelectElement;
   settingsModelSelect: HTMLSelectElement;
   setupModelSelect: HTMLSelectElement;
   modelPickerBtn: HTMLButtonElement;
@@ -295,7 +301,9 @@ export function initElements(): void {
   elements.chatAppShell = required<HTMLDivElement>('chat-app-shell');
   elements.tokenStatsEl = required<HTMLDivElement>('token-stats');
   elements.setupView = required<HTMLDivElement>('setup-view');
+  elements.setupProviderMessage = required<HTMLParagraphElement>('setup-provider-message');
   elements.setupApiKeyInput = required<HTMLInputElement>('setup-api-key-input');
+  elements.setupProviderSelect = required<HTMLSelectElement>('setup-provider-select');
   elements.setupToggleVisibilityBtn = required<HTMLButtonElement>('setup-toggle-visibility');
   elements.setupSaveKeyBtn = required<HTMLButtonElement>('setup-save-key-btn');
   elements.setupSaveKeyText = required<HTMLSpanElement>('setup-save-key-text');
@@ -314,6 +322,7 @@ export function initElements(): void {
   elements.settingsView = required<HTMLDivElement>('settings-view');
   elements.settingsBody = required<HTMLDivElement>('settings-body');
   elements.settingsApiKeyMasked = required<HTMLDivElement>('settings-api-key-masked');
+  elements.settingsProviderKeyLink = required<HTMLButtonElement>('settings-provider-key-link');
   elements.changeApiKeyBtn = required<HTMLButtonElement>('change-api-key-btn');
   elements.removeApiKeyBtn = required<HTMLButtonElement>('remove-api-key-btn');
   elements.changeApiKeyForm = required<HTMLDivElement>('change-api-key-form');
@@ -327,6 +336,7 @@ export function initElements(): void {
   elements.bingKeyInput = required<HTMLInputElement>('bing-key');
   elements.searchBackendSelect = required<HTMLSelectElement>('search-backend-select');
   elements.saveSettingsBtn = required<HTMLElement>('save-settings');
+  elements.settingsProviderSelect = required<HTMLSelectElement>('settings-provider-select');
   elements.settingsModelSelect = required<HTMLSelectElement>('settings-model-select');
   elements.setupModelSelect = required<HTMLSelectElement>('setup-model-select');
   elements.modelPickerBtn = required<HTMLButtonElement>('model-picker-btn');

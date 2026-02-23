@@ -326,7 +326,7 @@ export interface ToolLoopEmitter {
 }
 
 export interface LLMConfig {
-  provider: 'anthropic' | 'openai';
+  provider: 'anthropic' | 'openai' | 'gemini';
   apiKey: string;
   model: string;
   baseURL?: string;

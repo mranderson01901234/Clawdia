@@ -4,7 +4,7 @@ import { createLogger } from './logger';
 
 const log = createLogger('usage-tracker');
 
-export type ApiTarget = 'anthropic' | 'search';
+export type ApiTarget = 'anthropic' | 'gemini' | 'search';
 
 export interface UsageWarningPayload {
   type: 'conversation-anthropic-threshold' | 'session-threshold';
@@ -32,6 +32,7 @@ export class UsageTracker {
   private sessionTotalCalls = 0;
   private sessionCallsByTarget: Record<ApiTarget, number> = {
     anthropic: 0,
+    gemini: 0,
     search: 0,
   };
   private conversationUsage = new Map<string, ConversationUsage>();

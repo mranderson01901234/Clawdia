@@ -1,7 +1,7 @@
 
 import { randomUUID } from 'crypto';
 import { createLogger } from '../logger';
-import { getModelConfig, resolveModelId } from '../../shared/models';
+import { getModelConfig, getModelProvider, resolveModelId } from '../../shared/models';
 import type {
     PersistentTask,
     TraceStep,
@@ -118,7 +118,7 @@ export function generateExecutor(
     }
 
     // ── Cost estimation ──────────────────────────────────────
-    const haikuConfig = getModelConfig(resolveModelId('haiku'));
+    const haikuConfig = getModelConfig(resolveModelId('haiku', getModelProvider(task.model || '')));
     let estimatedCost = 0;
     if (haikuConfig) {
         for (const step of steps) {

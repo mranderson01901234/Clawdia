@@ -1,6 +1,6 @@
 import { IpcMainInvokeEvent, ipcMain } from 'electron';
 import { IPC } from '../shared/ipc-channels';
-import { CLAUDE_MODELS } from '../shared/models';
+import { PROVIDER_MODEL_OPTIONS, SUPPORTED_PROVIDERS, type LLMProvider } from '../shared/models';
 import {
   DocumentAttachment,
   ImageAttachment,
@@ -25,10 +25,12 @@ export class ValidationError extends Error {
   }
 }
 
-const MODEL_IDS = CLAUDE_MODELS.map((model) => model.id);
+const MODEL_IDS = PROVIDER_MODEL_OPTIONS.map((model) => model.id);
+const PROVIDERS = [...SUPPORTED_PROVIDERS] as const;
 const SEARCH_BACKENDS = ['serper', 'serpapi', 'bing', 'playwright'] as const;
 const LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const;
 const ANTHROPIC_KEY_PATTERN = /^sk-ant-[a-zA-Z0-9_-]+$/;
+const GEMINI_KEY_PATTERN = /^AIza[0-9A-Za-z_-]{32,}$/;
 const IMAGE_MIME_PATTERN = /^image\/(png|jpeg|gif|webp)$/;
 const NO_PAYLOAD = Symbol('no-payload');
 
@@ -37,7 +39,10 @@ export type SearchBackend = (typeof SEARCH_BACKENDS)[number];
 export type SettingsKey =
   | 'anthropic_api_key'
   | 'anthropicApiKey'
+  | 'gemini_api_key'
+  | 'geminiApiKey'
   | 'hasCompletedSetup'
+  | 'selectedProvider'
   | 'selectedModel'
   | 'serper_api_key'
   | 'serpapi_api_key'
@@ -82,15 +87,21 @@ export interface ChatTabsSetStatePayload {
 
 export interface ApiKeySetPayload {
   key: string;
+  provider?: LLMProvider;
 }
 
 export interface ApiKeyValidatePayload {
   key: string;
   model: string;
+  provider?: LLMProvider;
 }
 
 export interface ModelSetPayload {
   model: string;
+}
+
+export interface ProviderSetPayload {
+  provider: LLMProvider;
 }
 
 export interface SettingsSetPayload {
@@ -470,7 +481,10 @@ const mcpServerConfigValidator = isObject<MCPServerConfig>({
 const settingsKeyValidator = isStringOneOf<SettingsKey>('key', [
   'anthropic_api_key',
   'anthropicApiKey',
+  'gemini_api_key',
+  'geminiApiKey',
   'hasCompletedSetup',
+  'selectedProvider',
   'selectedModel',
   'serper_api_key',
   'serpapi_api_key',
@@ -487,7 +501,10 @@ const settingsKeyValidator = isStringOneOf<SettingsKey>('key', [
 const settingsValueValidatorByKey: Record<SettingsKey, Validator<unknown>> = {
   anthropic_api_key: isString('value'),
   anthropicApiKey: isString('value'),
+  gemini_api_key: isString('value'),
+  geminiApiKey: isString('value'),
   hasCompletedSetup: isBoolean('value'),
+  selectedProvider: isStringOneOf('value', PROVIDERS),
   selectedModel: isStringOneOf('value', MODEL_IDS),
   serper_api_key: isString('value'),
   serpapi_api_key: isString('value'),
@@ -521,23 +538,52 @@ export const idSchema = isObject<IdPayload>({
 
 export const chatTabsSetStateSchema = chatTabStateValidator;
 
-export const apiKeySetSchema = isObject<ApiKeySetPayload>({
-  key: allOf(
-    isNonEmptyString('key'),
-    isStringPattern('key', ANTHROPIC_KEY_PATTERN, 'valid Anthropic API key format')
-  ),
-});
+export const apiKeySetSchema: Validator<ApiKeySetPayload> = (input: unknown) => {
+  const base = isObject<ApiKeySetPayload>({
+    key: isNonEmptyString('key'),
+    provider: isOptional(isStringOneOf('provider', PROVIDERS)),
+  })(input);
+  if (!base.valid) return base;
+  return validateProviderApiKeyShape(base.data) as ValidationResult<ApiKeySetPayload>;
+};
 
-export const apiKeyValidateSchema = isObject<ApiKeyValidatePayload>({
-  key: allOf(
-    isNonEmptyString('key'),
-    isStringPattern('key', ANTHROPIC_KEY_PATTERN, 'valid Anthropic API key format')
-  ),
-  model: isNonEmptyString('model'),
-});
+export const apiKeyValidateSchema: Validator<ApiKeyValidatePayload> = (input: unknown) => {
+  const base = isObject<ApiKeyValidatePayload>({
+    key: isNonEmptyString('key'),
+    model: isNonEmptyString('model'),
+    provider: isOptional(isStringOneOf('provider', PROVIDERS)),
+  })(input);
+  if (!base.valid) return base;
+  return validateProviderApiKeyShape(base.data) as ValidationResult<ApiKeyValidatePayload>;
+};
+
+function validateProviderApiKeyShape(
+  payload: ApiKeySetPayload | ApiKeyValidatePayload
+): ValidationResult<ApiKeySetPayload | ApiKeyValidatePayload> {
+  const key = payload.key.trim();
+  const provider = payload.provider;
+  if (provider === 'anthropic') {
+    return ANTHROPIC_KEY_PATTERN.test(key)
+      ? ok(payload)
+      : fail('invalid Anthropic API key format');
+  }
+  if (provider === 'gemini') {
+    return GEMINI_KEY_PATTERN.test(key)
+      ? ok(payload)
+      : fail('invalid Gemini API key format');
+  }
+  if (ANTHROPIC_KEY_PATTERN.test(key) || GEMINI_KEY_PATTERN.test(key)) {
+    return ok(payload);
+  }
+  return fail('invalid API key format');
+}
 
 export const modelSetSchema = isObject<ModelSetPayload>({
   model: isStringOneOf('model', MODEL_IDS),
+});
+
+export const providerSetSchema = isObject<ProviderSetPayload>({
+  provider: isStringOneOf('provider', PROVIDERS),
 });
 
 export const settingsSetSchema: Validator<SettingsSetPayload> = (input: unknown) => {
@@ -801,6 +847,8 @@ export const ipcSchemas = {
   [IPC.API_KEY_VALIDATE]: apiKeyValidateSchema,
   [IPC.MODEL_GET]: noPayload,
   [IPC.MODEL_SET]: modelSetSchema,
+  [IPC.PROVIDER_GET]: noPayload,
+  [IPC.PROVIDER_SET]: providerSetSchema,
   [IPC.SETTINGS_GET]: noPayload,
   [IPC.SETTINGS_SET]: settingsSetSchema,
   [IPC.WINDOW_MINIMIZE]: noPayload,

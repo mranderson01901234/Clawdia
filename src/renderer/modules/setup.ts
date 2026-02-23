@@ -1,8 +1,8 @@
 import { hideArcade, resetArcadeDismissed, showArcade } from '../arcade/menu';
 import { navigatePanelToUrl } from './browser';
 import { ensureChatShellInitialized } from './chat';
-import { setVisibilityToggleState, syncAllModelSelects, togglePasswordInputVisibility } from './settings';
-import { ANTHROPIC_CONSOLE_URL, appState, elements } from './state';
+import { setVisibilityToggleState, syncAllModelSelects, togglePasswordInputVisibility, validateAndPersistProviderKey } from './settings';
+import { ANTHROPIC_CONSOLE_URL, GEMINI_CONSOLE_URL, appState, elements } from './state';
 
 export function initSetup(): void {
   elements.setupToggleVisibilityBtn.addEventListener('click', () => {
@@ -38,16 +38,16 @@ export function initSetup(): void {
         setSetupError('Please enter an API key.');
         return;
       }
-      const result = await window.api.validateApiKeyWithModel(apiKey, appState.currentSelectedModel);
+      const result = await validateAndPersistProviderKey(apiKey);
       if (!result.valid) {
         setSetupValidationState({ loading: false, success: false, text: 'Validate & Save' });
         setSetupError(result.error || 'Invalid API key. Please check and try again.');
         return;
       }
 
-      await window.api.setApiKey(apiKey);
+      await window.api.setSelectedProvider(appState.currentSelectedProvider);
       await window.api.setSelectedModel(appState.currentSelectedModel);
-      syncAllModelSelects(appState.currentSelectedModel);
+      syncAllModelSelects(appState.currentSelectedModel, appState.currentSelectedProvider);
 
       setSetupValidationState({ loading: false, success: true, text: 'Saved' });
       await new Promise((resolve) => window.setTimeout(resolve, 380));
@@ -93,7 +93,8 @@ function setSetupArcadeVisible(visible: boolean): void {
 }
 
 async function navigatePanelToAnthropicConsole(): Promise<void> {
-  await navigatePanelToUrl(ANTHROPIC_CONSOLE_URL);
+  const url = appState.currentSelectedProvider === 'gemini' ? GEMINI_CONSOLE_URL : ANTHROPIC_CONSOLE_URL;
+  await navigatePanelToUrl(url);
 }
 
 export function setSetupMode(enabled: boolean): void {

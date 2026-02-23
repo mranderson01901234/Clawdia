@@ -1,4 +1,4 @@
-import { getModelConfig, getModelTier, MODEL_CONFIGS, type ModelTier } from '../../shared/models';
+import { getModelProvider, getModelTier, MODEL_CONFIGS, type LLMProvider, type ModelTier } from '../../shared/models';
 import { createLogger } from '../logger';
 
 const log = createLogger('model-router');
@@ -39,14 +39,21 @@ const TIER_RANK: Record<ModelTier, number> = {
   opus: 2,
 };
 
-/** Pick the best model at or below `maxTier` for the given target tier */
-function pickModelAtTier(targetTier: ModelTier, maxTier: ModelTier): string {
+/** Pick the best model at or below `maxTier` for the given target tier/provider. */
+function pickModelAtTier(targetTier: ModelTier, maxTier: ModelTier, provider: LLMProvider): string {
   const maxRank = TIER_RANK[maxTier];
   const effectiveTier = TIER_RANK[targetTier] <= maxRank ? targetTier : maxTier;
 
-  // Find the first (newest) model at the effective tier
-  const model = MODEL_CONFIGS.find((m) => m.tier === effectiveTier);
-  return model?.id ?? MODEL_CONFIGS[0].id;
+  // Find the first (newest) model for this provider at the effective tier
+  const providerModels = MODEL_CONFIGS.filter((m) => m.provider === provider);
+  const model = providerModels.find((m) => m.tier === effectiveTier);
+  if (model) return model.id;
+
+  // Provider fallback: first model from provider
+  if (providerModels[0]) return providerModels[0].id;
+
+  // Global fallback (should never happen)
+  return MODEL_CONFIGS[0].id;
 }
 
 // ============================================================================
@@ -56,6 +63,7 @@ function pickModelAtTier(targetTier: ModelTier, maxTier: ModelTier): string {
 export function routeModel(config: RouterConfig, context: CallContext): RouteDecision {
   const { ceilingModel, enableSmartRouting } = config;
   const ceilingTier = getModelTier(ceilingModel);
+  const provider = getModelProvider(ceilingModel);
 
   // Smart routing disabled — always use ceiling model at high effort
   if (!enableSmartRouting) {
@@ -70,28 +78,28 @@ export function routeModel(config: RouterConfig, context: CallContext): RouteDec
     case 'extraction-text':
     case 'extraction-json':
       return {
-        model: pickModelAtTier('haiku', ceilingTier),
+        model: pickModelAtTier('haiku', ceilingTier, provider),
         effort: 'low',
         reason: `Extraction → ${ceilingTier === 'haiku' ? 'ceiling' : 'Haiku'} at low effort`,
       };
 
     case 'extraction-vision':
       return {
-        model: pickModelAtTier('haiku', ceilingTier),
+        model: pickModelAtTier('haiku', ceilingTier, provider),
         effort: 'low',
         reason: `Vision extraction → ${ceilingTier === 'haiku' ? 'ceiling' : 'Haiku'} at low effort`,
       };
 
     case 'chat-only':
       return {
-        model: pickModelAtTier('sonnet', ceilingTier),
+        model: pickModelAtTier('sonnet', ceilingTier, provider),
         effort: 'medium',
         reason: `Chat-only → ${ceilingTier === 'haiku' ? 'ceiling' : 'Sonnet'} at medium effort`,
       };
 
     case 'tool-planning':
       return {
-        model: pickModelAtTier('sonnet', ceilingTier),
+        model: pickModelAtTier('sonnet', ceilingTier, provider),
         effort: 'high',
         reason: `Tool planning → ${ceilingTier === 'haiku' ? 'ceiling' : 'Sonnet'} at high effort`,
       };

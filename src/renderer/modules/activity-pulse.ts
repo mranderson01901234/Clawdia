@@ -367,7 +367,11 @@ function scheduleIdleMessage(): void {
   clearIdleMessageTimer();
   state.idleMessageTimer = setTimeout(() => {
     if (!state.active || state.toolsRunning > 0) return;
-    setStatusText('Analyzing the latest results and planning the next step.');
+    if (state.toolsCompleted > 0) {
+      setStatusText('Action complete. Finalizing the response.');
+      return;
+    }
+    setStatusText('Preparing the first action.');
   }, IDLE_MESSAGE_DELAY_MS);
 }
 
@@ -514,6 +518,10 @@ export function initActivityPulse(): void {
     if (state.toolsRunning > 0) return;
 
     clearIdleMessageTimer();
+    if (state.iteration > 1 || state.toolsCompleted > 0) {
+      setStatusText(`Finalizing response with ${getModelLabel(info.model)}.`);
+      return;
+    }
     const nextStep = state.iteration + 1;
     setStatusText(`Planning step ${nextStep} with ${getModelLabel(info.model)}.`);
   });

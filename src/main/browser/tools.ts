@@ -1,7 +1,7 @@
 import { Page } from 'playwright';
 import { createHash } from 'crypto';
-import Anthropic from '@anthropic-ai/sdk';
-import { AnthropicClient } from '../llm/client';
+import { AnthropicClient, type LLMClient } from '../llm/client';
+import { GeminiClient } from '../llm/gemini-client';
 import {
   createTab,
   switchTab,
@@ -26,7 +26,7 @@ import {
 } from '../search/backends';
 import type { ConsensusResult } from '../search/backends';
 import { store } from '../store';
-import { DEFAULT_MODEL } from '../../shared/models';
+import { DEFAULT_MODEL, DEFAULT_PROVIDER, type LLMProvider } from '../../shared/models';
 import { getPlaywrightPool, PageOperation, PageResult } from './pool';
 import { createLogger, perfLog } from '../logger';
 import { compressPageContent } from '../content/compressor';
@@ -638,8 +638,16 @@ function getSelectedModel(): string {
   return (store.get('selectedModel') as string) || DEFAULT_MODEL;
 }
 
+function getSelectedProvider(): LLMProvider {
+  return (store.get('selectedProvider') as LLMProvider | undefined) || DEFAULT_PROVIDER;
+}
+
 function getAnthropicApiKey(): string {
   return ((store.get('anthropicApiKey') as string) || '').trim();
+}
+
+function getGeminiApiKey(): string {
+  return ((store.get('geminiApiKey') as string) || '').trim();
 }
 
 function clampText(text: string, maxChars = MAX_EXTRACT_CHARS): string {
@@ -677,18 +685,21 @@ function parseJsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
-function getSharedClient(): AnthropicClient | null {
-  const apiKey = getAnthropicApiKey();
+function getSharedClient(): LLMClient | null {
+  const provider = getSelectedProvider();
+  const apiKey = provider === 'gemini' ? getGeminiApiKey() : getAnthropicApiKey();
   if (!apiKey) return null;
   const model = getSelectedModel();
-  return new AnthropicClient(apiKey, model);
+  return provider === 'gemini'
+    ? new GeminiClient(apiKey, model)
+    : new AnthropicClient(apiKey, model);
 }
 
 async function llmExtract(pageData: Record<string, unknown>, schema: Record<string, string>): Promise<Record<string, unknown>> {
   const client = getSharedClient();
   if (!client) {
     return {
-      _error: 'Missing Anthropic API key for extraction.',
+      _error: 'Missing provider API key for extraction.',
       _raw: pageData,
     };
   }
@@ -856,7 +867,7 @@ async function captureVisionInputs(page: Page, fullPage: boolean): Promise<Visio
 
 async function llmVisionExtractText(images: VisionImageInput[]): Promise<string> {
   const client = getSharedClient();
-  if (!client) return 'Missing Anthropic API key for visual extraction.';
+  if (!client) return 'Missing provider API key for visual extraction.';
 
   const valid = images.filter((img) => img.base64 && img.base64.length > 0);
   if (valid.length === 0) return 'No image content available for visual extraction.';
@@ -932,7 +943,7 @@ async function llmExtractFromText(
   const client = getSharedClient();
   if (!client) {
     return {
-      _error: 'Missing Anthropic API key for extraction.',
+      _error: 'Missing provider API key for extraction.',
       _raw_text: clampText(sourceText),
     };
   }

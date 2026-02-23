@@ -1,10 +1,10 @@
 
 import { executeTool as executeBrowserTool } from '../browser/tools';
 import { executeLocalTool } from '../local/tools';
-import { resolveModelId } from '../../shared/models';
+import { getModelProvider, resolveModelId } from '../../shared/models';
 import { createLogger } from '../logger';
 import type { Page } from 'playwright';
-import type { AnthropicClient } from '../llm/client';
+import type { LLMClient } from '../llm/client';
 import type {
     TaskExecutor,
     ExecutorStep,
@@ -22,10 +22,10 @@ const log = createLogger('executor-runner');
  */
 export class ExecutorRunner {
     private variables: Map<string, any> = new Map();
-    private client: AnthropicClient;
+    private client: LLMClient;
     private isolatedPage: Page | null = null;
 
-    constructor(client: AnthropicClient, isolatedPage?: Page | null) {
+    constructor(client: LLMClient, isolatedPage?: Page | null) {
         this.client = client;
         this.isolatedPage = isolatedPage ?? null;
     }
@@ -100,7 +100,7 @@ export class ExecutorRunner {
             case 'llm': {
                 // Uses Haiku via client.complete() — the only step that costs money.
                 const prompt = this.interpolate(step.prompt_template);
-                const haikuModel = resolveModelId('haiku');
+                const haikuModel = resolveModelId('haiku', getModelProvider(this.client.getModel()));
                 const response = await this.client.complete(
                     [{ role: 'user' as const, content: prompt }],
                     { model: haikuModel, maxTokens: step.max_tokens || 500 },
