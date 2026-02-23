@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { GoogleGenerativeAI } from '@google/generative-ai';
 import { Message } from '../../shared/types';
 import { DEFAULT_MODEL, getModelLimits, getModelsForProvider } from '../../shared/models';
 import { RateLimiter } from '../rate-limiter';
@@ -307,10 +308,12 @@ function hasToolResultMessages(messages: Message[]): boolean {
 export class GeminiClient implements LLMClient {
   private apiKey: string;
   private model: string;
+  private sdk: GoogleGenerativeAI;
 
   constructor(apiKey: string, model?: string) {
     this.apiKey = apiKey;
     this.model = model && model.startsWith('gemini-') ? model : pickGeminiDefaultModel();
+    this.sdk = new GoogleGenerativeAI(apiKey);
   }
 
   getModel(): string {
@@ -368,7 +371,6 @@ export class GeminiClient implements LLMClient {
       return nextBody;
     };
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(requestModel)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.apiKey)}`;
     let useMinimalSchema = false;
 
     let lastError: unknown;
@@ -379,35 +381,26 @@ export class GeminiClient implements LLMClient {
 
       try {
         const body = buildBody(useMinimalSchema);
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-          signal: options?.signal,
-        });
+        const model = this.sdk.getGenerativeModel(({
+          model: requestModel,
+          ...(fullSystemPrompt ? { systemInstruction: fullSystemPrompt } : {}),
+          ...(tools.length > 0
+            ? {
+                tools: [{
+                  functionDeclarations: buildGeminiFunctionDeclarations(tools, useMinimalSchema),
+                }],
+              }
+            : {}),
+          safetySettings: GEMINI_SAFETY_SETTINGS as any,
+        }) as any);
 
-        if (!response.ok) {
-          const errText = await response.text().catch(() => '');
-          const isSchemaStateError = response.status === 400 &&
-            /too many states|constraint that has too many states/i.test(errText);
-          if (isSchemaStateError && tools.length > 0 && !useMinimalSchema) {
-            useMinimalSchema = true;
-            log.warn('[Gemini] Tool schema too complex for serving; retrying with minimized function schemas');
-            continue;
-          }
-          const err: any = new Error(errText || `Gemini API error ${response.status}`);
-          err.status = response.status;
-          throw err;
-        }
+        const streamReq: Record<string, unknown> = {
+          contents,
+          generationConfig: body.generationConfig,
+          ...(tools.length > 0 ? { toolConfig: body.toolConfig } : {}),
+        };
 
-        if (!response.body) {
-          throw new Error('Gemini stream response body is empty');
-        }
-
-        const decoder = new TextDecoder();
-        const reader = response.body.getReader();
-        let buffer = '';
-        let rawStream = '';
+        const streamResult = await model.generateContentStream(streamReq as any);
         let finalChunk: any = null;
         let streamedText = '';
         const seenToolSigs = new Set<string>();
@@ -466,96 +459,17 @@ export class GeminiClient implements LLMClient {
           }
         };
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const decoded = decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-          rawStream += decoded;
-          buffer += decoded;
-
-          const events = buffer.split('\n\n');
-          buffer = events.pop() || '';
-
-          for (const event of events) {
-            const trimmedEvent = event.trim();
-            if (!trimmedEvent) continue;
-            const dataLines = event
-              .split('\n')
-              .map((line) => line.trim())
-              .filter((line) => line.startsWith('data:'))
-              .map((line) => line.slice(5).trim());
-            const payloadRaw = dataLines.join('\n');
-            if (payloadRaw && payloadRaw !== '[DONE]') {
-              try {
-                const parsed = JSON.parse(payloadRaw);
-                handleChunk(parsed);
-                continue;
-              } catch {
-                // fall through to non-SSE parsing
-              }
-            }
-
-            // Fallback: some Gemini responses may not use data: prefixed SSE frames.
-            try {
-              const parsed = JSON.parse(trimmedEvent);
-              if (Array.isArray(parsed)) {
-                for (const item of parsed) handleChunk(item);
-              } else {
-                handleChunk(parsed);
-              }
-            } catch {
-              // Ignore unparseable event fragments.
-            }
-          }
+        for await (const chunk of streamResult.stream) {
+          handleChunk(chunk);
         }
 
-        // Parse any trailing buffered SSE event.
-        if (buffer.trim().length > 0) {
-          const dataLines = buffer
-            .split('\n')
-            .map((line) => line.trim())
-            .filter((line) => line.startsWith('data:'))
-            .map((line) => line.slice(5).trim());
-          const payloadRaw = dataLines.join('\n');
-          if (payloadRaw && payloadRaw !== '[DONE]') {
-            try {
-              handleChunk(JSON.parse(payloadRaw));
-            } catch {
-              // Ignore trailing partial JSON and try raw fallback below.
-            }
-          }
-        }
-
-        // Last fallback: parse the complete raw stream as JSON/JSON-array if nothing was parsed.
-        if (!finalChunk && rawStream.trim().length > 0) {
-          const trimmed = rawStream.trim();
-          try {
-            const parsed = JSON.parse(trimmed);
-            if (Array.isArray(parsed)) {
-              for (const item of parsed) handleChunk(item);
-            } else {
-              handleChunk(parsed);
-            }
-          } catch {
-            const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
-            for (const line of lines) {
-              if (!(line.startsWith('{') || line.startsWith('['))) continue;
-              try {
-                const parsed = JSON.parse(line);
-                if (Array.isArray(parsed)) {
-                  for (const item of parsed) handleChunk(item);
-                } else {
-                  handleChunk(parsed);
-                }
-              } catch {
-                // best effort
-              }
-            }
-          }
+        const finalResponse = await streamResult.response;
+        if (finalResponse) {
+          handleChunk(finalResponse);
         }
 
         if (!finalChunk) {
-          log.warn(`[Gemini] Stream parse yielded no JSON chunks. raw_snippet=${rawStream.slice(0, 320).replace(/\s+/g, ' ')}`);
+          log.warn('[Gemini] Stream parse yielded no response chunks.');
         } else if (parsedChunks > 0) {
           log.debug(`[Gemini] Parsed ${parsedChunks} stream chunk(s). streamedTextChars=${streamedText.length}`);
         }
@@ -606,18 +520,12 @@ export class GeminiClient implements LLMClient {
             ...body,
             toolConfig: { functionCallingConfig: { mode: 'NONE' } },
           };
-          const noneEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(requestModel)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
           try {
-            const fallbackResp = await fetch(noneEndpoint, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(noneBody),
-              signal: options?.signal,
-            });
-            if (fallbackResp.ok) {
-              const fallbackData = await fallbackResp.json() as any;
+            const fallbackResp = await model.generateContent(noneBody as any);
+            const fallbackData = fallbackResp.response as any;
+            if (fallbackData) {
               const fallbackParts: any[] = Array.isArray(fallbackData?.candidates?.[0]?.content?.parts)
-                ? fallbackData.candidates[0].content.parts
+                ? fallbackData?.candidates?.[0]?.content?.parts
                 : [];
               const fallbackText = fallbackParts
                 .map((p) => (typeof p?.text === 'string' ? p.text : ''))
@@ -657,6 +565,13 @@ export class GeminiClient implements LLMClient {
       } catch (err: any) {
         lastError = err;
         if (err instanceof Error && err.name === 'AbortError') throw err;
+        const errText = String(err?.message || '');
+        const isSchemaStateError = /too many states|constraint that has too many states/i.test(errText);
+        if (isSchemaStateError && tools.length > 0 && !useMinimalSchema) {
+          useMinimalSchema = true;
+          log.warn('[Gemini] Tool schema too complex for serving; retrying with minimized function schemas');
+          continue;
+        }
         const status = Number(err?.status || 0);
         if (!isRetryableStatus(status) || attempt === MAX_RETRIES) {
           throw err;
@@ -687,7 +602,6 @@ export class GeminiClient implements LLMClient {
     await limiter.acquire();
     usageTracker.trackApiCall('gemini');
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(requestModel)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
     const body = {
       contents: convertCompleteMessages(messages),
       generationConfig: {
@@ -695,20 +609,12 @@ export class GeminiClient implements LLMClient {
       },
       safetySettings: GEMINI_SAFETY_SETTINGS,
     };
-
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: options?.signal,
-    });
-
-    if (!response.ok) {
-      const txt = await response.text().catch(() => '');
-      throw new Error(txt || `Gemini API error ${response.status}`);
-    }
-
-    const data = await response.json() as any;
+    const model = this.sdk.getGenerativeModel(({
+      model: requestModel,
+      safetySettings: GEMINI_SAFETY_SETTINGS as any,
+    }) as any);
+    const response = await model.generateContent(body as any);
+    const data = response.response as any;
     const candidate = data?.candidates?.[0] || {};
     const parts: any[] = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
     const text = parts

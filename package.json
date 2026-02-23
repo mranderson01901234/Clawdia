@@ -55,6 +55,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",
+    "@google/generative-ai": "^0.24.1",
     "@modelcontextprotocol/sdk": "^1.0.0",
     "@playwright/mcp": "^0.0.64",
     "better-sqlite3": "^12.6.2",
