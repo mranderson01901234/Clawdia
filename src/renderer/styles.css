@@ -51,6 +51,9 @@ body {
   color: var(--text-primary);
   height: 100vh;
   overflow: hidden;
+  border: 3px solid rgba(255, 255, 255, 0.05);
+  border-radius: 10px;
+  box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.4);
 }
 
 html,
@@ -70,6 +73,7 @@ body {
   height: 100vh;
   max-width: 100%;
   overflow: hidden;
+  border-radius: 10px;
 }
 
 .app-container {
@@ -124,7 +128,8 @@ body {
   flex-direction: column;
   min-width: 0;
   height: 100%;
-  border-left: 1px solid rgba(255, 255, 255, 0.04);
+  border-left: 3px solid rgba(255, 255, 255, 0.05);
+  box-shadow: inset 2px 0 12px rgba(0, 0, 0, 0.4);
   container-type: inline-size;
   container-name: browser-panel;
 }
@@ -800,17 +805,17 @@ body {
    ============================================================================ */
 
 .user-message {
-  background: transparent;
+  background: #1E88E5;
   border-radius: 14px;
   padding: 14px 18px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid #64B5F6;
   max-width: 85%;
   width: fit-content;
   align-self: flex-end;
   margin-left: auto;
   font-size: 17px;
-  box-shadow: none;
-  color: var(--text-secondary);
+  box-shadow: 0 2px 8px rgba(30, 136, 229, 0.25);
+  color: #fff;
 }
 
 .user-message-label {
@@ -1079,43 +1084,56 @@ button.primary:hover:not(:disabled) {
 }
 
 #send.primary {
-  background: transparent;
-  border: none;
+  background: #1E88E5;
+  border: 1.5px solid #64B5F6;
   min-width: 0;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   font-size: 0;
-  border-radius: 6px;
-  color: var(--accent-blue, #1E88E5);
+  border-radius: 50%;
+  color: #fff;
   transform: none;
   display: flex;
   align-items: center;
   justify-content: center;
   position: relative;
-  box-shadow: none;
+  box-shadow: 0 2px 8px rgba(30, 136, 229, 0.25);
   transition: all var(--transition-fast);
 }
 
+#send.primary.has-text {
+  background: #1E88E5;
+  border-color: #90CAF9;
+  box-shadow: 0 0 10px rgba(30, 136, 229, 0.4), 0 0 20px rgba(30, 136, 229, 0.15);
+}
+
 #send.primary:hover:not(:disabled) {
-  background: rgba(30, 136, 229, 0.1);
+  background: #42A5F5;
+  border-color: #BBDEFB;
+  box-shadow: 0 0 12px rgba(30, 136, 229, 0.5), 0 0 24px rgba(30, 136, 229, 0.2);
+  transform: translateY(-1px);
 }
 
 #send.primary:active:not(:disabled) {
-  transform: scale(0.9);
+  transform: scale(0.92);
+  box-shadow: 0 1px 4px rgba(30, 136, 229, 0.3);
 }
 
 #send.primary:disabled {
-  opacity: 0.3;
+  opacity: 0.35;
+  background: var(--bg-tertiary);
+  border-color: transparent;
   color: var(--text-tertiary);
+  box-shadow: none;
 }
 
 /* Send button SVG icon */
 #send.primary svg {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   stroke: currentColor;
-  stroke-width: 1.6;
+  stroke-width: 2;
   fill: none;
 }
 
@@ -1578,6 +1596,7 @@ button:disabled {
   align-items: center;
   justify-content: center;
   background: var(--bg-secondary);
+  margin-bottom: 3px;
 }
 
 
@@ -3080,13 +3099,14 @@ button.danger:hover:not(:disabled) {
    TOOL ACTIVITY PANEL
    ============================================================================ */
 
-/* The panel sits above #output in the chat-scroll-region flow.
-   When expanded the list overlays the entire chat area with a dark backdrop. */
+/* Sticky tool panel above the composer/input area.
+   When expanded the list opens upward and overlays chat content. */
 
 .tool-activity-panel {
   flex-shrink: 0;
   position: relative;
-  z-index: 20;
+  z-index: 30;
+  margin: 0 0 6px;
   transition: all var(--transition-fast);
 }
 
@@ -3098,11 +3118,13 @@ button.danger:hover:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
+  padding: 8px 12px;
   cursor: pointer;
   user-select: none;
-  min-height: 28px;
-  border-radius: 6px;
+  min-height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), rgba(255, 255, 255, 0));
 }
 
 .tool-activity-header:hover {
@@ -3159,9 +3181,10 @@ button.danger:hover:not(:disabled) {
 .tool-activity-list {
   display: none;
   position: absolute;
-  top: 100%;
+  bottom: calc(100% + 8px);
   left: 0;
   right: 0;
+  top: auto;
   max-height: 50vh;
   overflow-y: auto;
   background: var(--bg-secondary);

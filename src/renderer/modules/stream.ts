@@ -42,6 +42,11 @@ export function setStreaming(streaming: boolean): void {
   elements.sendBtn.classList.toggle('hidden', streaming);
   elements.cancelBtn.classList.toggle('hidden', !streaming);
   elements.promptEl.disabled = streaming;
+  if (streaming) {
+    onStreamStart();
+  } else {
+    onStreamEnd();
+  }
 }
 
 /**
@@ -304,8 +309,6 @@ function startAssistantMessage(): void {
   appState.streamingContainer.className = 'assistant-content streaming';
   elements.outputEl.appendChild(appState.streamingContainer);
   appState.currentTextChunk = null;
-  // Lifecycle: Notify tool activity panel that streaming has started
-  onStreamStart();
 }
 
 function scheduleStreamFlush(): void {
@@ -356,9 +359,6 @@ function finalizeAssistantMessage(fullText: string): void {
   flushPendingStreamText();
   cleanupPulseLines();
   
-  // Lifecycle: Notify tool activity panel that streaming has ended
-  onStreamEnd();
-
   appState.streamingContainer.classList.remove('streaming');
   const finalText = fullText || appState.fullStreamBuffer;
   const target = appState.streamingContainer;

@@ -71,8 +71,8 @@ const log = createLogger('tool-loop');
 // Legacy hardcoded constants — still used as absolute ceilings.
 // Per-model limits from getModelLimits() are applied at runtime and will
 // be lower than these for Haiku / Sonnet.  Opus keeps the original values.
-const MAX_TOOL_CALLS_CEILING = 80;
-const MAX_TOOL_ITERATIONS_CEILING = 60;
+const MAX_TOOL_CALLS_CEILING = 100;
+const MAX_TOOL_ITERATIONS_CEILING = 100;
 const MAX_TOOL_LOOP_WALL_MS = 20 * 60 * 1000; // 20 minutes hard ceiling per run
 
 /**
@@ -2347,17 +2347,22 @@ export class ToolLoop {
 
     try {
       const runWithPrompts = async (): Promise<string> => {
+        // Start the tool execution ONCE — approval only extends the wait time,
+        // it must NOT re-execute the tool (which caused duplicate runs + infinite popups).
+        const execPromise = executeOnce().then(res => {
+          completed = true;
+          return res;
+        });
+
         while (!completed) {
           let timeoutId: any;
-          const execPromise = executeOnce().then(res => {
-            if (timeoutId) clearTimeout(timeoutId);
-            return res;
-          });
           const timeoutPromise = new Promise<string>((resolve) => {
             timeoutId = setTimeout(() => resolve('__CLAWDIA_TIMEOUT__'), timeoutMs);
           });
 
           const winner = await Promise.race([execPromise, timeoutPromise]);
+          if (timeoutId) clearTimeout(timeoutId);
+
           if (winner === '__CLAWDIA_TIMEOUT__' && !completed) {
             log.info(`Tool ${toolCall.name} (${toolCall.id}) still running after ${timeoutMs}ms`);
             if (requestApproval) {
@@ -2374,7 +2379,7 @@ export class ToolLoop {
 
               if (decision === 'APPROVE' || decision === 'TASK' || decision === 'ALWAYS') {
                 log.info(`User chose to continue ${toolCall.name}`);
-                // Loop again to wait another timeout period
+                // Loop again to wait another timeout period (same execPromise)
                 continue;
               } else {
                 log.info(`User chose to cancel ${toolCall.name}`);
@@ -2382,7 +2387,7 @@ export class ToolLoop {
                 return '[Cancelled by user]';
               }
             } else {
-              // No approval solicitor — continue
+              // No approval solicitor — continue waiting
               continue;
             }
           } else {
@@ -2390,7 +2395,8 @@ export class ToolLoop {
             return winner;
           }
         }
-        return '[Error in timeout loop]';
+        // execPromise completed during approval wait
+        return await execPromise;
       };
 
       result = await runWithPrompts();

@@ -819,6 +819,7 @@ export const ipcSchemas = {
   [IPC.BROWSER_FORWARD]: noPayload,
   [IPC.BROWSER_REFRESH]: noPayload,
   [IPC.BROWSER_SET_BOUNDS]: browserSetBoundsSchema,
+  [IPC.BROWSER_DEVTOOLS_TOGGLE]: noPayload,
   [IPC.BROWSER_TAB_NEW]: browserTabNewSchema,
   [IPC.BROWSER_TAB_LIST]: noPayload,
   [IPC.BROWSER_TAB_SWITCH]: browserTabSchema,

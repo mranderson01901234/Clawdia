@@ -563,6 +563,12 @@ function setActiveSourceTab(sourceId: string): void {
 }
 
 export async function ensureSourceTabForUrl(url: string): Promise<void> {
+  if (elements.panelContainer.classList.contains('hidden')) {
+    elements.panelContainer.classList.remove('hidden');
+    elements.panelContainer.classList.remove('panel-user-hidden');
+    syncBrowserBounds();
+  }
+
   const finalUrl = url.trim();
   const existing = Array.from(appState.sourceTabs.values()).find((source) => source.url === finalUrl);
   if (existing) {
@@ -585,6 +591,7 @@ export function handleSourceLinkClick(event: MouseEvent): void {
 
 function renderBrowserMenuRoot(): void {
   elements.browserMenuBody.innerHTML =
+    '<button class="browser-menu-item" data-action="devtools">Page DevTools</button>' +
     '<button class="browser-menu-item" data-action="history">History</button>' +
     '<button class="browser-menu-item" data-action="clear-data">Clear Data</button>';
 }
@@ -647,6 +654,10 @@ async function handleBrowserMenuAction(action: string): Promise<void> {
     case 'history':
       closeBrowserMenu();
       await showBrowserHistoryPage();
+      break;
+    case 'devtools':
+      closeBrowserMenu();
+      await window.api.browserToggleDevTools();
       break;
     case 'clear-history':
       renderBrowserMenuConfirm(

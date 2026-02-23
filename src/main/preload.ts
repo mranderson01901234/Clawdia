@@ -281,6 +281,8 @@ const api = {
   browserSetBounds: (bounds: { x: number; y: number; width: number; height: number }) =>
     invokeChecked(IPC.BROWSER_SET_BOUNDS, bounds),
 
+  browserToggleDevTools: () => invokeChecked(IPC.BROWSER_DEVTOOLS_TOGGLE),
+
   browserTabNew: (url?: string) => invokeChecked(IPC.BROWSER_TAB_NEW, { url }),
 
   browserTabList: () => invokeChecked(IPC.BROWSER_TAB_LIST),

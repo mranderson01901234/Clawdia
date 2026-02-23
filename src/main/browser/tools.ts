@@ -1715,8 +1715,9 @@ async function toolNavigate(url: string): Promise<string> {
     return `Failed to navigate to ${targetUrl}: ${result.error || 'unknown error'}. ${diagnoseNavError(result.error, targetUrl)}`;
   }
 
-  // Wait for BrowserView to finish loading (event-driven, up to 3s timeout).
-  await waitForLoad(3000);
+  // Wait for BrowserView to finish loading (event-driven, up to 5s timeout).
+  // SPAs like Yahoo Mail, Gmail, etc. need more time for JS bundles and OAuth redirects.
+  await waitForLoad(5000);
 
   // Try to read the page via Playwright if available.
   const page = getActiveOrCreatePage();
@@ -1728,7 +1729,7 @@ async function toolNavigate(url: string): Promise<string> {
   // BrowserView fallback when Playwright is unavailable.
   const browserViewSnapshot = await getBrowserViewSnapshot(30_000);
   if (browserViewSnapshot) return browserViewSnapshot;
-  return `Navigated to ${targetUrl}. (Page reading unavailable.)`;
+  return `Navigated to ${targetUrl}. Page content could not be read. Use browser_screenshot to see the page visually and continue with the task.`;
 }
 
 async function toolReadPage(url?: unknown): Promise<string> {
@@ -1753,7 +1754,7 @@ async function toolReadPage(url?: unknown): Promise<string> {
     if (!navResult.success) {
       return `Failed to read ${targetUrl}: ${navResult.error || 'unknown error'}. ${diagnoseNavError(navResult.error, targetUrl)}`;
     }
-    await waitForLoad(3000);
+    await waitForLoad(5000);
   }
 
   const page = getActiveOrCreatePage();
@@ -3419,14 +3420,23 @@ async function getPageSnapshot(page: Page): Promise<string> {
   const title = await page.title().catch(() => '');
   const url = page.url() || 'about:blank';
 
+  // Known interactive webapp domains — always use ARIA snapshot for these.
+  // These are SPAs or webapps where text extraction would lose all interactive metadata.
+  const INTERACTIVE_DOMAINS = /\b(mail\.|outlook\.|gmail|yahoo\.com|slack\.com|discord\.com|notion\.so|docs\.google|drive\.google|github\.com|trello\.com|figma\.com|airtable\.com|asana\.com|jira|linear\.app|twitter\.com|x\.com|facebook\.com|instagram\.com|reddit\.com|messenger\.com|web\.whatsapp|teams\.microsoft|calendar\.google)\b/i;
+  const isKnownWebapp = INTERACTIVE_DOMAINS.test(url);
+
   // Classify page type: content pages get direct text extraction (less noise),
   // interactive pages get ARIA snapshot (preserves element roles for clicking).
-  const pageType = await page.evaluate(() => {
+  const pageType = isKnownWebapp ? 'interactive' : await page.evaluate(() => {
     const main = document.querySelector('article, main, [role="main"]');
     const inputs = document.querySelectorAll('input, select, textarea').length;
     const buttons = document.querySelectorAll('button, [role="button"]').length;
+    const links = document.querySelectorAll('a[href]').length;
+    const ariaElements = document.querySelectorAll('[role="tab"], [role="menuitem"], [role="listbox"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="link"], [role="treeitem"]').length;
+    const totalInteractive = inputs + buttons + links + ariaElements;
     const contentLen = main?.textContent?.trim().length || 0;
-    if (contentLen > 3000 && inputs < 5 && buttons < 10) return 'content';
+    // Only classify as content if clearly article-like with minimal interactivity
+    if (contentLen > 5000 && totalInteractive < 15) return 'content';
     return 'interactive';
   }).catch(() => 'interactive' as const);
 
@@ -3442,7 +3452,7 @@ async function getPageSnapshot(page: Page): Promise<string> {
   } else {
     // Interactive pages: ARIA snapshot preserves roles/labels for element targeting
     try {
-      const ariaSnapshot = await page.locator('body').ariaSnapshot({ timeout: 1500 });
+      const ariaSnapshot = await page.locator('body').ariaSnapshot({ timeout: 4000 });
       if (ariaSnapshot && ariaSnapshot.trim()) {
         content = compressPageContent(ariaSnapshot, { maxChars: 6_000 }).text;
       }

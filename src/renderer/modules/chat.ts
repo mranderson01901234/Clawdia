@@ -44,6 +44,12 @@ export function initChat(): void {
   }
 
   elements.sendBtn.addEventListener('click', sendMessage);
+
+  // Toggle glow on send button when textarea has text
+  elements.promptEl.addEventListener('input', () => {
+    elements.sendBtn.classList.toggle('has-text', elements.promptEl.value.trim().length > 0);
+  });
+
   elements.promptEl.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();

@@ -1045,8 +1045,43 @@ function createWindow(): void {
   win.webContents.once('did-finish-load', () => {
     if (win.isDestroyed()) return;
     delete (win as any).__loadRetries;
-    // In dev, show only after main frame has loaded to avoid blank window on restart.
-    if (isDev) win.show();
+
+    // In dev, ensure localhost:5173 is actually serving Clawdia before showing the window.
+    // A different app on the same port can otherwise appear as a blank/wrong renderer.
+    if (isDev) {
+      void (async () => {
+        const currentUrl = win.webContents.getURL();
+        const isDevRendererUrl = currentUrl.startsWith(DEV_LOAD_URL);
+        if (isDevRendererUrl) {
+          let looksLikeClawdia = false;
+          try {
+            looksLikeClawdia = await win.webContents.executeJavaScript(
+              "Boolean(document.getElementById('chat-app-shell') && document.getElementById('panel-container'))",
+              true
+            );
+          } catch {
+            looksLikeClawdia = false;
+          }
+          if (!looksLikeClawdia) {
+            log.error('[Main] Dev renderer sanity check failed: localhost:5173 is not Clawdia UI');
+            const wrongRendererHtml = `data:text/html,${encodeURIComponent(
+              `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Clawdia Dev Error</title></head><body style="font-family:sans-serif;padding:2rem;max-width:36rem;line-height:1.5;">
+                <h1>Wrong app on port 5173</h1>
+                <p>Clawdia expected its Vite dev server at <code>http://localhost:5173</code>, but a different page was loaded.</p>
+                <p>Stop the process using port 5173, then run <code>npm run dev</code> again.</p>
+                <p>Helpful check: <code>ss -ltnp | rg 5173</code></p>
+                <button onclick="location.href='${DEV_LOAD_URL}'" style="padding:0.5rem 1rem;cursor:pointer;">Retry</button>
+              </body></html>`
+            )}`;
+            await win.loadURL(wrongRendererHtml).catch(() => {});
+            if (!win.isDestroyed()) win.show();
+            return;
+          }
+        }
+        if (!win.isDestroyed()) win.show();
+      })();
+    }
+
     // Flush any task state updates that arrived while window was closed
     setTimeout(() => flushPendingTaskState(), 500);
   });

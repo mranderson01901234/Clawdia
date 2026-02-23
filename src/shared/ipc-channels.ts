@@ -21,6 +21,7 @@ export const IPC = {
   BROWSER_FORWARD: 'browser:forward',
   BROWSER_REFRESH: 'browser:refresh',
   BROWSER_SET_BOUNDS: 'browser:set-bounds',
+  BROWSER_DEVTOOLS_TOGGLE: 'browser:devtools:toggle',
   BROWSER_TAB_NEW: 'browser:tab:new',
   BROWSER_TAB_LIST: 'browser:tab:list',
   BROWSER_TAB_SWITCH: 'browser:tab:switch',

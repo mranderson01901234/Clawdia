@@ -1,4 +1,4 @@
-import { BrowserView, BrowserWindow, session } from 'electron';
+import { BrowserView, BrowserWindow, Menu, clipboard, session, type MenuItemConstructorOptions } from 'electron';
 import { chromium, Browser, BrowserContext, Page } from 'playwright';
 import { IPC, IPC_EVENTS } from '../../shared/ipc-channels';
 import { BrowserTabInfo } from '../../shared/types';
@@ -99,7 +99,12 @@ const TABS_UPDATED_EVENT = IPC_EVENTS.BROWSER_TABS_UPDATED;
 
 let mainWindow: BrowserWindow | null = null;
 let browserView: BrowserView | null = null;
+let devToolsView: BrowserView | null = null;
+let devToolsVisible = false;
 let currentBounds: { x: number; y: number; width: number; height: number } | null = null;
+const DEVTOOLS_MIN_WIDTH = 360;
+const BROWSER_MIN_WIDTH_WITH_DEVTOOLS = 320;
+const DEVTOOLS_SPLIT_RATIO = 0.42;
 
 // Playwright state — optional overlay for automation / page reading.
 let playwrightBrowser: Browser | null = null;
@@ -271,6 +276,17 @@ function withProtocol(url: string): string {
   return `https://${trimmed}`;
 }
 
+function isInAppNavigableUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  if (rawUrl === 'about:blank') return true;
+  try {
+    const parsed = new URL(rawUrl);
+    return ['http:', 'https:', 'file:', 'about:', 'data:'].includes(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
 let knownCdpPort: number | null = null;
 
 export function setCdpPort(port: number): void {
@@ -418,43 +434,26 @@ function wireAuthPopup(popup: BrowserWindow, initialUrl: string): void {
   // Match BrowserView UA so auth providers do not branch to Electron-specific behavior.
   popup.webContents.setUserAgent(sanitizeUserAgent(popup.webContents.getUserAgent()));
 
-  popup.webContents.on('will-navigate', (_event, navUrl) => {
+  popup.webContents.on('will-navigate', (event, navUrl) => {
     log.debug(`Auth popup navigating to: ${navUrl}`);
+    if (!isBlankPopupUrl(navUrl)) {
+      event.preventDefault();
+      routeUrlToInAppTab(navUrl, 'auth-popup:navigate');
+      try { popup.close(); } catch { /* ignore */ }
+    }
   });
 
-  // Handle nested popups / window.open inside the auth popup — keep them in-app.
-  // Without this, auth flows that open secondary windows (e.g. CAPTCHA, 2FA) go
-  // to the system browser and break the flow.
+  // Handle nested popups / window.open inside the auth popup — enforce tab-only behavior.
   popup.webContents.setWindowOpenHandler((details) => {
     log.info(`Auth popup opening child window: ${details.url}`);
-    // Allow auth URLs and blank popups as child windows inside the app
-    if (isAuthUrl(details.url) || isBlankPopupUrl(details.url)) {
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-          width: 500,
-          height: 700,
-          parent: popup,
-          modal: false,
-          show: true,
-          autoHideMenuBar: true,
-          webPreferences: {
-            nodeIntegration: false,
-            contextIsolation: true,
-            sandbox: true,
-          },
-        },
-      };
-    }
-    // Non-auth URLs from auth popup: load inside the popup itself instead of
-    // falling through to the system browser.
-    popup.loadURL(details.url).catch(() => {});
+    routeUrlToInAppTab(details.url, 'auth-popup:window-open');
     return { action: 'deny' };
   });
 
-  // Wire nested popups created by the auth popup
+  // If Electron still creates a child popup, immediately reroute to tabs and close it.
   popup.webContents.on('did-create-window', (childPopup, details) => {
-    wireAuthPopup(childPopup, details.url);
+    routeUrlToInAppTab(details.url, 'auth-popup:did-create-window');
+    try { childPopup.close(); } catch { /* ignore */ }
   });
 
   // Let the popup complete callback scripts naturally, then refresh parent view on close.
@@ -465,6 +464,126 @@ function wireAuthPopup(popup: BrowserWindow, initialUrl: string): void {
 
 function isBlankPopupUrl(url: string): boolean {
   return url === 'about:blank' || url === '';
+}
+
+function routeUrlToInAppTab(url: string, source: string): void {
+  if (!url || isBlankPopupUrl(url)) return;
+  if (!isInAppNavigableUrl(url)) {
+    log.warn(`[${source}] Blocked non-navigable popup URL: ${url}`);
+    return;
+  }
+  log.info(`[${source}] Routing popup/new-window URL into in-app tab: ${url}`);
+  void createTab(url).catch((err: any) => {
+    log.warn(`[${source}] Failed to create tab from popup URL: ${err?.message || err}`);
+  });
+}
+
+function destroyDevToolsView(): void {
+  devToolsVisible = false;
+  if (devToolsView && mainWindow && !mainWindow.isDestroyed()) {
+    try { mainWindow.removeBrowserView(devToolsView); } catch { /* ignore */ }
+  }
+  if (devToolsView?.webContents && !devToolsView.webContents.isDestroyed()) {
+    try { devToolsView.webContents.close(); } catch { /* ignore */ }
+  }
+  devToolsView = null;
+}
+
+function applyBrowserViewBounds(): void {
+  if (!browserView || !currentBounds) return;
+
+  const base = currentBounds;
+  const canSplitForDevTools =
+    devToolsVisible &&
+    !!devToolsView &&
+    base.width >= DEVTOOLS_MIN_WIDTH + BROWSER_MIN_WIDTH_WITH_DEVTOOLS &&
+    base.height > 100;
+
+  if (!canSplitForDevTools) {
+    browserView.setBounds(base);
+    if (devToolsView) {
+      devToolsView.setBounds({ x: -9999, y: -9999, width: 1, height: 1 });
+    }
+    return;
+  }
+
+  const preferredDevtoolsWidth = Math.round(base.width * DEVTOOLS_SPLIT_RATIO);
+  const maxDevtoolsWidth = base.width - BROWSER_MIN_WIDTH_WITH_DEVTOOLS;
+  const devtoolsWidth = Math.max(DEVTOOLS_MIN_WIDTH, Math.min(preferredDevtoolsWidth, maxDevtoolsWidth));
+  const browserWidth = Math.max(BROWSER_MIN_WIDTH_WITH_DEVTOOLS, base.width - devtoolsWidth);
+
+  browserView.setBounds({
+    x: base.x,
+    y: base.y,
+    width: browserWidth,
+    height: base.height,
+  });
+
+  if (devToolsView) {
+    devToolsView.setBounds({
+      x: base.x + browserWidth,
+      y: base.y,
+      width: Math.max(1, base.width - browserWidth),
+      height: base.height,
+    });
+  }
+}
+
+function showBrowserViewContextMenu(params: Electron.ContextMenuParams): void {
+  const selection = String(params.selectionText || '').trim();
+  const linkURL = String(params.linkURL || '').trim();
+  const srcURL = String(params.srcURL || '').trim();
+  const isEditable = Boolean(params.isEditable);
+  const flags = params.editFlags;
+  const template: MenuItemConstructorOptions[] = [];
+
+  if (linkURL && isInAppNavigableUrl(linkURL)) {
+    template.push({
+      label: 'Open Link in New Tab',
+      click: () => {
+        void createTab(linkURL).catch((err: any) => {
+          log.warn(`Failed to open link in new tab from context menu: ${err?.message || err}`);
+        });
+      },
+    });
+    template.push({
+      label: 'Copy Link Address',
+      click: () => clipboard.writeText(linkURL),
+    });
+  } else if (linkURL) {
+    template.push({
+      label: 'Copy Link Address',
+      click: () => clipboard.writeText(linkURL),
+    });
+  }
+
+  if (srcURL && /^https?:\/\//i.test(srcURL)) {
+    template.push({
+      label: 'Copy Image Address',
+      click: () => clipboard.writeText(srcURL),
+    });
+  }
+
+  if (isEditable) {
+    if (template.length > 0) template.push({ type: 'separator' });
+    template.push({ role: 'undo', enabled: flags.canUndo });
+    template.push({ role: 'redo', enabled: flags.canRedo });
+    template.push({ type: 'separator' });
+    template.push({ role: 'cut', enabled: flags.canCut });
+    template.push({ role: 'copy', enabled: flags.canCopy });
+    template.push({ role: 'paste', enabled: flags.canPaste });
+    template.push({ role: 'selectAll', enabled: flags.canSelectAll });
+  } else {
+    if (selection) {
+      if (template.length > 0) template.push({ type: 'separator' });
+      template.push({ role: 'copy', enabled: flags.canCopy });
+    }
+    template.push({ role: 'selectAll', enabled: flags.canSelectAll });
+  }
+
+  if (template.length === 0) return;
+  const menu = Menu.buildFromTemplate(template);
+  menu.popup({ window: mainWindow ?? undefined });
 }
 
 // ---------------------------------------------------------------------------
@@ -489,13 +608,30 @@ function ensureBrowserView(): BrowserView {
   if (mainWindow) {
     mainWindow.addBrowserView(browserView);
     if (currentBounds) {
-      browserView.setBounds(currentBounds);
+      applyBrowserViewBounds();
     }
 
     browserView.webContents.on('did-start-navigation', (_event, url) => {
       mainWindow?.webContents.send(IPC_EVENTS.BROWSER_LOADING, true);
       // Fire-and-forget: import Chrome cookies for this domain into BrowserView session
       void maybeImportCookiesForNavigation(url);
+    });
+
+    browserView.webContents.on('devtools-closed', () => {
+      destroyDevToolsView();
+      applyBrowserViewBounds();
+    });
+
+    browserView.webContents.on('context-menu', (_event, params) => {
+      showBrowserViewContextMenu(params);
+    });
+
+    // Prevent OS/external-browser handoff for unsupported protocols.
+    browserView.webContents.on('will-navigate', (event, navUrl) => {
+      if (!isInAppNavigableUrl(navUrl)) {
+        event.preventDefault();
+        log.warn(`Blocked non-web navigation in BrowserView: ${navUrl}`);
+      }
     });
 
     browserView.webContents.on('did-navigate', (_event, url) => {
@@ -561,9 +697,9 @@ function ensureBrowserView(): BrowserView {
     });
 
     browserView.webContents.on('did-create-window', (popup, details) => {
-      // Wire ALL popups that were allowed through setWindowOpenHandler —
-      // they need UA sanitization and nested popup handling to stay in-app.
-      wireAuthPopup(popup, details.url);
+      // Hard fallback: if a popup is created, immediately route URL to tab-only flow.
+      routeUrlToInAppTab(details.url, 'browserview:did-create-window');
+      try { popup.close(); } catch { /* ignore */ }
     });
 
     browserView.webContents.setWindowOpenHandler((details) => {
@@ -572,32 +708,30 @@ function ensureBrowserView(): BrowserView {
       const userGesture = hasUserGesture ? Boolean(details.userGesture) : true;
       const isBlank = isBlankPopupUrl(url);
       const isAuth = isAuthUrl(url);
+      const inAppNavigable = isInAppNavigableUrl(url);
 
-      // Allow auth popups and blank popups (common for OAuth flows) as in-app windows.
-      // Also allow any popup triggered by user gesture — the user clicked something
-      // and expects the result to stay inside the app (e.g., Gmail sign-in, OAuth).
-      if (isAuth || isBlank || userGesture) {
-        log.info(`Allowing in-app popup (auth=${isAuth}, blank=${isBlank}, gesture=${userGesture}): ${url || 'about:blank'}`);
-        return {
-          action: 'allow',
-          overrideBrowserWindowOptions: {
-            width: 500,
-            height: 700,
-            parent: mainWindow ?? undefined,
-            modal: false,
-            show: true,
-            autoHideMenuBar: true,
-            webPreferences: {
-              nodeIntegration: false,
-              contextIsolation: true,
-              sandbox: true,
-            },
-          },
-        };
+      // Keep strict in-app tab behavior: any concrete URL opens as a new tab,
+      // never as an external/system window or separate popup BrowserWindow.
+      if (!isBlank && url && inAppNavigable) {
+        log.info(`Redirecting popup/new-window to in-app tab (auth=${isAuth}, gesture=${userGesture}): ${url}`);
+        void createTab(url).catch((err: any) => {
+          log.warn(`Failed to create tab from popup URL: ${err?.message || err}`);
+        });
+        return { action: 'deny' };
       }
-      // Script-initiated popups with no user gesture and no auth URL: load inline.
-      log.debug(`Denying popup (no gesture, not auth), navigating inline: ${url}`);
-      void navigate(url);
+
+      // Block unsupported protocols (intent:, market:, etc.) from escaping to OS handlers.
+      if (url && !inAppNavigable) {
+        log.warn(`Blocked popup/new-window with unsupported protocol: ${url}`);
+        return { action: 'deny' };
+      }
+
+      // Deny blank popups to avoid detached windows; navigation should happen via tabs.
+      if (isBlank) {
+        log.debug('Denied about:blank popup to enforce tab-only browsing');
+        return { action: 'deny' };
+      }
+
       return { action: 'deny' };
     });
 
@@ -606,6 +740,7 @@ function ensureBrowserView(): BrowserView {
       log.error(`BrowserView renderer gone: reason=${details.reason}, exitCode=${details.exitCode}`);
       if (details.reason === 'crashed' || details.reason === 'oom' || details.reason === 'killed') {
         log.warn('BrowserView crashed — will recreate on next navigation');
+        destroyDevToolsView();
         // Mark as dead so next ensureBrowserView() creates a fresh one
         if (browserView && !browserView.webContents.isDestroyed()) {
           try { browserView.webContents.close(); } catch { /* ignore */ }
@@ -1063,20 +1198,15 @@ export async function initPlaywright(): Promise<void> {
 
 export async function navigate(url: string): Promise<{ success: boolean; url?: string; error?: string }> {
   const targetUrl = withProtocol(url);
-  mainWindow?.webContents.send(IPC_EVENTS.BROWSER_LOADING, true);
-
-  const view = ensureBrowserView();
-
+  // Product requirement: every page open should create a new in-app tab.
+  // Route all navigation through createTab() so UI, tool calls, and popup
+  // redirects consistently open as separate tabs.
   try {
-    await view.webContents.loadURL(targetUrl);
+    await createTab(targetUrl);
+    return { success: true, url: targetUrl };
   } catch (error: any) {
-    mainWindow?.webContents.send(IPC_EVENTS.BROWSER_LOADING, false);
     return { success: false, error: error?.message || 'Navigation failed' };
   }
-
-  updateActiveTab();
-  emitTabState();
-  return { success: true, url: targetUrl };
 }
 
 // ---------------------------------------------------------------------------
@@ -1347,10 +1477,39 @@ export function setupBrowserIpc(): void {
 
   handleValidated(IPC.BROWSER_SET_BOUNDS, ipcSchemas[IPC.BROWSER_SET_BOUNDS], async (_event, bounds) => {
     currentBounds = bounds;
-    if (browserView) {
-      browserView.setBounds(bounds);
-    }
+    applyBrowserViewBounds();
     return { success: true };
+  });
+
+  handleValidated(IPC.BROWSER_DEVTOOLS_TOGGLE, ipcSchemas[IPC.BROWSER_DEVTOOLS_TOGGLE], async () => {
+    const view = browserView;
+    if (!view || view.webContents.isDestroyed()) return { success: false, error: 'No active browser view.' };
+    if (view.webContents.isDevToolsOpened()) {
+      view.webContents.closeDevTools();
+      destroyDevToolsView();
+      applyBrowserViewBounds();
+    } else {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { success: false, error: 'Main window unavailable.' };
+      }
+      if (!devToolsView) {
+        devToolsView = new BrowserView({
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+          },
+        });
+      }
+      mainWindow.addBrowserView(devToolsView);
+      view.webContents.setDevToolsWebContents(devToolsView.webContents);
+      devToolsVisible = true;
+      applyBrowserViewBounds();
+      // Use a custom BrowserView host instead of a detached window so DevTools
+      // is always visible inside the browser panel.
+      view.webContents.openDevTools({ mode: 'detach', activate: true });
+    }
+    return { success: true, opened: view.webContents.isDevToolsOpened() };
   });
 
   handleValidated(IPC.BROWSER_TAB_NEW, ipcSchemas[IPC.BROWSER_TAB_NEW], async (_event, payload) => {
@@ -1519,6 +1678,8 @@ export async function closeBrowser(): Promise<void> {
     playwrightBrowser = null;
     browserContext = null;
   }
+
+  destroyDevToolsView();
 
   if (browserView) {
     if (mainWindow && !mainWindow.isDestroyed()) {

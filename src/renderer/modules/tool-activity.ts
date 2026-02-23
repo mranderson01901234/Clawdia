@@ -16,6 +16,7 @@ let expanded = false;
 let currentEntries: ToolActivityEntry[] = [];
 let currentWarning: string | undefined;
 let isStreaming = false;  // Track if a response is currently streaming
+let autoExpandedThisTurn = false;
 
 const TOOL_ICONS: Record<string, string> = {
   browser_search: '🔍',
@@ -119,10 +120,15 @@ function createPanel(): void {
   panelEl.appendChild(warningEl);
   panelEl.appendChild(listEl);
 
-  // Insert before the output element
-  const outputParent = elements.outputEl.parentElement;
-  if (outputParent) {
-    outputParent.insertBefore(panelEl, elements.outputEl);
+  // Mount above the input section so the panel stays visible while chat scrolls.
+  const inputSection = document.querySelector('.input-section');
+  if (inputSection?.parentElement) {
+    inputSection.parentElement.insertBefore(panelEl, inputSection);
+  } else {
+    const outputParent = elements.outputEl.parentElement;
+    if (outputParent) {
+      outputParent.insertBefore(panelEl, elements.outputEl);
+    }
   }
 }
 
@@ -201,7 +207,7 @@ function updateBadge(): void {
   const errors = currentEntries.filter(e => e.status === 'error').length;
 
   if (count === 0) {
-    badgeEl.textContent = 'No tools used';
+    badgeEl.textContent = isStreaming ? 'Preparing tool calls...' : 'No tools used';
     badgeEl.className = 'tool-activity-badge';
     return;
   }
@@ -242,6 +248,11 @@ function handleToolActivity(entry: ToolActivityEntry): void {
   }
 
   updateBadge();
+  if (!autoExpandedThisTurn && entry.status === 'running') {
+    expanded = true;
+    autoExpandedThisTurn = true;
+    if (panelEl) panelEl.classList.add('expanded');
+  }
   if (expanded) renderEntries();
   if (panelEl) panelEl.classList.remove('hidden');
 }
@@ -278,14 +289,21 @@ function handleToolActivitySummary(summary: ToolActivitySummary): void {
 /** Mark the start of streaming — automatically show the tool activity panel. */
 export function onStreamStart(): void {
   createPanel();
+  currentEntries = [];
+  currentWarning = undefined;
   isStreaming = true;
+  autoExpandedThisTurn = false;
   if (panelEl) {
     panelEl.classList.remove('hidden');
     panelEl.classList.remove('finalized');
+    panelEl.classList.remove('has-warning');
   }
-  // Don't expand automatically — let user expand if interested
+  // Start collapsed; auto-expand once the first running tool arrives.
   expanded = false;
   if (panelEl) panelEl.classList.remove('expanded');
+  updateBadge();
+  updateWarning();
+  renderEntries();
 }
 
 /** Mark the end of streaming — tool activity is now finalized. */

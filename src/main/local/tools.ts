@@ -358,6 +358,8 @@ export interface LocalToolExecutionContext {
   signal?: AbortSignal;
 }
 
+const DEFAULT_SHELL_EXEC_TIMEOUT_SECONDS = 1800;
+
 export function resolveCapabilityTrustPolicy(context?: LocalToolExecutionContext): TrustPolicy {
   if (context?.capabilityTrustPolicy) return context.capabilityTrustPolicy;
   const mode = context?.autonomyMode || 'guided';
@@ -384,7 +386,7 @@ export const LOCAL_TOOL_DEFINITIONS: LocalToolDefinition[] = [
         },
         timeout: {
           type: 'number',
-          description: 'Optional timeout in seconds. Default 30. Use 0 for no timeout.',
+          description: `Optional timeout in seconds. Default ${DEFAULT_SHELL_EXEC_TIMEOUT_SECONDS}. Use 0 for no timeout.`,
         },
       },
       required: ['command'],
@@ -635,7 +637,8 @@ export async function toolShellExec(input: {
 }, context?: LocalToolExecutionContext): Promise<string> {
   const rawCommand = String(input?.command || '');
   const cwd = input?.working_directory || homedir();
-  const timeoutMs = input?.timeout === 0 ? 0 : (input?.timeout || 30) * 1000;
+  const effectiveTimeoutSeconds = input?.timeout || DEFAULT_SHELL_EXEC_TIMEOUT_SECONDS;
+  const timeoutMs = input?.timeout === 0 ? 0 : effectiveTimeoutSeconds * 1000;
 
   const emitCapability = (event: CapabilityEvent): void => {
     try {
@@ -837,7 +840,7 @@ export async function toolShellExec(input: {
     if (err?.stderr) output += (output ? '\n\n[stderr]\n' : '[stderr]\n') + err.stderr;
 
     if (err?.killed) {
-      output += `\n\n[Process killed - timeout after ${input?.timeout || 30}s. Hint: increase timeout param or simplify the command]`;
+      output += `\n\n[Process killed - timeout after ${effectiveTimeoutSeconds}s. Hint: increase timeout param or simplify the command]`;
     } else if (typeof err?.code !== 'undefined') {
       output += `\n\n[Exit code: ${err.code}]`;
       // Add actionable hints for common exit codes
