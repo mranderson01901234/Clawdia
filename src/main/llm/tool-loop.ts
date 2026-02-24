@@ -20,7 +20,7 @@ import {
 } from '../../shared/types';
 import { IPC, IPC_EVENTS } from '../../shared/ipc-channels';
 import { buildSystemPrompt, getStaticPrompt, getDynamicPrompt, type PromptTier } from './system-prompt';
-import { getModelLabel, getModelConfig, getModelLimits, type ModelLimits } from '../../shared/models';
+import { getModelLabel, getModelConfig, getModelLimits, getModelProvider, type ModelLimits } from '../../shared/models';
 import { BROWSER_TOOL_DEFINITIONS, executeTool as executeBrowserTool } from '../browser/tools';
 import { LOCAL_TOOL_DEFINITIONS, executeLocalTool, type LocalToolExecutionContext } from '../local/tools';
 import { generateSynthesisThought, generateThought } from './thought-generator';
@@ -74,6 +74,13 @@ const log = createLogger('tool-loop');
 const MAX_TOOL_CALLS_CEILING = 100;
 const MAX_TOOL_ITERATIONS_CEILING = 100;
 const MAX_TOOL_LOOP_WALL_MS = 20 * 60 * 1000; // 20 minutes hard ceiling per run
+const PAGE_READ_TOTAL_INPUT_BUDGET = 25_000;
+const PAGE_READ_SINGLE_PASS_MIN_SCORE = 0.8;
+const UNCACHED_RUNTIME_MAX_TOOLS = 18;
+const SIMPLE_BROWSER_EXECUTOR_MIN_SCORE = 0.75;
+const SIMPLE_BROWSER_READ_INTENT_RE = /\b(navigate|go to|open|visit|check|read|summarize|extract|inbox|email|unread|messages?)\b/i;
+const SIMPLE_BROWSER_INTERACTIVE_RE = /\b(click|type|fill|submit|post|tweet|reply|send|scroll|drag|drop)\b/i;
+const SIMPLE_MAIL_INTENT_RE = /\b(gmail|google mail|yahoo mail|yahoo|outlook|hotmail|live mail|inbox|email)\b/i;
 
 /**
  * Detect when the model falsely claims it lacks capabilities it actually has.
@@ -86,8 +93,14 @@ import { store } from '../store';
 // Dynamically reads from ConversationManager so runtime changes apply everywhere
 const getMaxHistoryMessages = () => ConversationManager.getMaxPersistedMessages();
 const MAX_FINAL_RESPONSE_CONTINUATIONS = 3;
-const MAX_TOOL_RESULT_IN_HISTORY = 3000; // chars — retain more context for long tasks
-const MAX_TOOL_RESULT_CHARS = 25_000; // hard cap on any single tool result before it enters conversation
+import {
+  parseImageResult,
+  getToolResultInputCap,
+  estimateMessageTokens,
+  compressOldToolResults,
+  emergencyCompressMessages,
+  MAX_TOOL_RESULT_CHARS,
+} from './compression';
 // KEEP_FULL_TOOL_RESULTS removed — now derived from ModelLimits per run.
 // See compressOldToolResults() which accepts the value as a parameter.
 const LOCAL_TOOL_NAMES = new Set(LOCAL_TOOL_DEFINITIONS.map((tool) => tool.name));
@@ -95,11 +108,100 @@ import { VAULT_TOOL_DEFINITIONS, executeVaultTool } from '../vault/tools';
 import { TASK_TOOL_DEFINITIONS, executeTaskTool } from '../tasks/task-tools';
 import { ARCHIVE_TOOL_DEFINITIONS, executeArchiveTool } from '../archive/tools';
 import { DEEP_RESEARCH_TOOL_DEFINITION, executeDeepResearch } from './agents/research-agent';
+import {
+  llmExecutorRegistry,
+  resolveExecutorTemplate,
+  type ExecutorTraceStep,
+} from './executor-registry';
+import type { ArchetypeId } from './task-archetype';
 
 const ALL_TOOLS = [...BROWSER_TOOL_DEFINITIONS, ...LOCAL_TOOL_DEFINITIONS, SEQUENTIAL_THINKING_TOOL_DEFINITION, ...VAULT_TOOL_DEFINITIONS, ...TASK_TOOL_DEFINITIONS, ...ARCHIVE_TOOL_DEFINITIONS, DEEP_RESEARCH_TOOL_DEFINITION];
 const VAULT_TOOL_NAMES = new Set(VAULT_TOOL_DEFINITIONS.map(t => t.name));
 const TASK_TOOL_NAMES = new Set(TASK_TOOL_DEFINITIONS.map(t => t.name));
 const ARCHIVE_TOOL_NAMES = new Set(ARCHIVE_TOOL_DEFINITIONS.map(t => t.name));
+const ALWAYS_INCLUDE_LOCAL = new Set(['create_document']);
+const ALWAYS_INCLUDE_REASONING = new Set(['sequential_thinking']);
+const BROWSER_CORE_TOOL_NAMES = new Set([
+  'browser_navigate',
+  'browser_read_page',
+  'browser_read_tabs',
+  'browser_extract',
+  'browser_tab',
+  'browser_click',
+  'browser_type',
+  'browser_press_key',
+  'browser_scroll',
+  'browser_screenshot',
+  'browser_search',
+  'browser_search_rich',
+  'browser_news',
+  'browser_images',
+  'cache_read',
+  ...Array.from(ALWAYS_INCLUDE_REASONING),
+]);
+const BROWSER_EXPANDED_TOOL_NAMES = new Set([
+  ...Array.from(BROWSER_CORE_TOOL_NAMES),
+  'browser_batch',
+  'browser_visual_extract',
+  'browser_interact',
+  'browser_fill_form',
+  'browser_shopping',
+  'browser_places',
+  'memory_search',
+  'file_read',
+  'directory_tree',
+  'process_manager',
+  'shell_exec',
+]);
+const LOCAL_CORE_TOOL_NAMES = new Set([
+  'file_read',
+  'file_write',
+  'file_edit',
+  'directory_tree',
+  'process_manager',
+  'shell_exec',
+  'cache_read',
+  'cache_write',
+  'memory_search',
+  ...Array.from(ALWAYS_INCLUDE_REASONING),
+  ...Array.from(ALWAYS_INCLUDE_LOCAL),
+]);
+const LOCAL_EXPANDED_TOOL_NAMES = new Set([
+  ...Array.from(LOCAL_CORE_TOOL_NAMES),
+  'browser_navigate',
+  'browser_read_page',
+  'browser_extract',
+  'browser_read_tabs',
+  'browser_tab',
+  'browser_search',
+  'browser_search_rich',
+  'browser_news',
+  'browser_images',
+]);
+const EXPANDED_LOCAL_FOR_BROWSER = new Set([
+  'shell_exec',
+  'file_read',
+  'file_edit',
+  'file_write',
+  'directory_tree',
+  'process_manager',
+  'memory_search',
+  'cache_read',
+  'cache_write',
+  'sequential_thinking',
+  ...Array.from(ALWAYS_INCLUDE_LOCAL),
+]);
+const BROWSER_BRIDGE_TOOLS_FOR_LOCAL = new Set([
+  'browser_navigate',
+  'browser_read_page',
+  'browser_extract',
+  'browser_read_tabs',
+  'browser_tab',
+  'browser_search',
+  'browser_search_rich',
+  'browser_news',
+  'browser_images',
+]);
 
 const CAPABILITY_CHANNEL_BY_EVENT_NAME: Partial<Record<CapabilityLifecycleEventName, string>> = {
   CAPABILITY_DISCOVERED: IPC_EVENTS.CAPABILITY_DISCOVERED,
@@ -239,6 +341,46 @@ function filterMediaExtractTools(tools: typeof ALL_TOOLS, allowBrowserAuth: bool
   });
 }
 
+function applyToolClassFilter(toolClass: ToolClass): typeof ALL_TOOLS {
+  if (toolClass === 'browser') {
+    return ALL_TOOLS.filter((tool) =>
+      BROWSER_CORE_TOOL_NAMES.has(tool.name) ||
+      TASK_TOOL_NAMES.has(tool.name) ||
+      ARCHIVE_TOOL_NAMES.has(tool.name)
+    ) as typeof ALL_TOOLS;
+  }
+  if (toolClass === 'local') {
+    return ALL_TOOLS.filter((tool) =>
+      LOCAL_CORE_TOOL_NAMES.has(tool.name) ||
+      TASK_TOOL_NAMES.has(tool.name) ||
+      ARCHIVE_TOOL_NAMES.has(tool.name)
+    ) as typeof ALL_TOOLS;
+  }
+  return ALL_TOOLS;
+}
+
+function applyExpandedClassFilter(toolClass: ToolClass): typeof ALL_TOOLS {
+  if (toolClass === 'browser') {
+    return ALL_TOOLS.filter((tool) =>
+      BROWSER_EXPANDED_TOOL_NAMES.has(tool.name) ||
+      TASK_TOOL_NAMES.has(tool.name) ||
+      ARCHIVE_TOOL_NAMES.has(tool.name) ||
+      VAULT_TOOL_NAMES.has(tool.name) ||
+      tool.name === 'deep_research'
+    ) as typeof ALL_TOOLS;
+  }
+  if (toolClass === 'local') {
+    return ALL_TOOLS.filter((tool) =>
+      LOCAL_EXPANDED_TOOL_NAMES.has(tool.name) ||
+      TASK_TOOL_NAMES.has(tool.name) ||
+      ARCHIVE_TOOL_NAMES.has(tool.name) ||
+      VAULT_TOOL_NAMES.has(tool.name) ||
+      tool.name === 'deep_research'
+    ) as typeof ALL_TOOLS;
+  }
+  return ALL_TOOLS;
+}
+
 async function executeTool_deprecated(
   name: string,
   input: Record<string, unknown>,
@@ -331,6 +473,62 @@ const BROWSER_STATELESS_TOOL_NAMES = new Set([
   'browser_images',
   'cache_read',
 ]);
+const PAGE_READ_MINIMAL_TOOL_NAMES = new Set([
+  'browser_navigate',
+  'browser_read_page',
+  'browser_read_tabs',
+  'browser_extract',
+  'browser_tab',
+  'cache_read',
+]);
+const UNCACHED_RUNTIME_TOOL_PRIORITY = [
+  'browser_navigate',
+  'browser_read_page',
+  'browser_read_tabs',
+  'browser_extract',
+  'browser_tab',
+  'browser_click',
+  'browser_type',
+  'browser_press_key',
+  'browser_scroll',
+  'browser_screenshot',
+  'browser_search',
+  'browser_search_rich',
+  'browser_news',
+  'browser_images',
+  'cache_read',
+  'sequential_thinking',
+  'memory_search',
+  'file_read',
+  'directory_tree',
+  'process_manager',
+];
+
+function optimizeToolsForUncachedRuntime(tools: typeof ALL_TOOLS | []): typeof ALL_TOOLS | [] {
+  if (!Array.isArray(tools) || tools.length <= UNCACHED_RUNTIME_MAX_TOOLS) return tools;
+
+  const byName = new Map<string, typeof tools[number]>();
+  for (const tool of tools) byName.set(tool.name, tool);
+
+  const selected: Array<typeof tools[number]> = [];
+  for (const name of UNCACHED_RUNTIME_TOOL_PRIORITY) {
+    const tool = byName.get(name);
+    if (!tool) continue;
+    selected.push(tool);
+    byName.delete(name);
+    if (selected.length >= UNCACHED_RUNTIME_MAX_TOOLS) break;
+  }
+
+  if (selected.length < UNCACHED_RUNTIME_MAX_TOOLS) {
+    for (const tool of tools) {
+      if (selected.length >= UNCACHED_RUNTIME_MAX_TOOLS) break;
+      if (selected.some((t) => t.name === tool.name)) continue;
+      selected.push(tool);
+    }
+  }
+
+  return selected as typeof ALL_TOOLS;
+}
 
 const HYBRID_HEADLESS_TOOL_NAMES = new Set([
   'browser_read_page',
@@ -400,6 +598,16 @@ interface IterationLlmStats {
   outputTokens: number;
   cacheReadInputTokens: number;
   cacheCreationInputTokens: number;
+}
+
+interface RunTraceMeta {
+  userMessage: string;
+  archetype: ArchetypeId;
+  toolClass: ToolClass;
+  score: number;
+  model: string;
+  provider: string;
+  executorId?: string;
 }
 
 interface CreateDocumentLlmMetrics {
@@ -505,295 +713,115 @@ function makeMessage(role: Message['role'], content: string): Message {
   };
 }
 
-/**
- * Detect a tool result that contains an image (e.g. browser_screenshot).
- * Returns a multi-part content array for the Anthropic API tool_result,
- * or null if the result is a normal text string.
- */
-function parseImageResult(
-  result: string,
-): Array<{ type: string;[key: string]: unknown }> | null {
-  if (!result.startsWith('{"__clawdia_image_result__":true')) return null;
-  try {
-    const parsed = JSON.parse(result);
-    if (!parsed.__clawdia_image_result__ || !parsed.image_base64) return null;
-    const blocks: Array<{ type: string;[key: string]: unknown }> = [
-      {
-        type: 'image',
-        source: {
-          type: 'base64',
-          media_type: parsed.media_type || 'image/png',
-          data: parsed.image_base64,
-        },
-      },
-    ];
-    if (parsed.text) {
-      blocks.push({ type: 'text', text: parsed.text });
-    }
-    return blocks;
-  } catch {
-    return null;
-  }
+function normalizeTextFingerprint(input: string): string {
+  return input.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-/**
- * Truncate a tool result string for storage in conversation history.
- * The LLM already saw the full result in the current iteration;
- * subsequent API calls only need a summary. Kept tight (~375 tokens)
- * to prevent context bloat on Opus which lacks compaction.
- */
-function truncateForHistory(result: string): string {
-  if (result.length <= MAX_TOOL_RESULT_IN_HISTORY) return result;
-  const MAX = MAX_TOOL_RESULT_IN_HISTORY;
-  const SEPARATOR_BUDGET = 60; // room for "[... truncated N chars, ~N lines ...]" line
-  const TAIL_RATIO = 0.3;
-  const tail = Math.floor((MAX - SEPARATOR_BUDGET) * TAIL_RATIO);
-  const head = MAX - SEPARATOR_BUDGET - tail;
-  const lineCount = (result.match(/\n/g) || []).length;
-  const truncated = result.length - head - tail;
-  return `${result.slice(0, head)}\n\n[... truncated ${truncated} chars, ~${lineCount} lines ...]\n\n${result.slice(-tail)}`;
+function findMaxOverlapSuffixPrefix(existing: string, incoming: string, minOverlap = 40): number {
+  const max = Math.min(existing.length, incoming.length);
+  for (let size = max; size >= minOverlap; size -= 1) {
+    if (existing.slice(-size) === incoming.slice(0, size)) return size;
+  }
+  return 0;
 }
 
-/**
- * Compress old tool_result messages in the conversation history.
- * Keeps the last KEEP_FULL_TOOL_RESULTS tool_result messages at full size;
- * truncates everything older. This dramatically reduces input tokens
- * on iterations 5+ of a tool loop.
- */
-// WeakSet to track messages already compressed — avoids re-parsing JSON on every iteration
-const compressedMessages = new WeakSet<Message>();
-
-function compressOldToolResults(messages: Message[], keepFull: number = 4): void {
-  // Walk backwards to find tool_result messages (stored as JSON arrays)
-  let toolResultCount = 0;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role !== 'user' || !msg.content.startsWith('[')) continue;
-
-    // Skip if already compressed in a previous iteration
-    if (compressedMessages.has(msg)) {
-      toolResultCount++;
-      continue;
-    }
-
-    let parsed: unknown[];
-    try {
-      parsed = JSON.parse(msg.content);
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(parsed)) continue;
-
-    const hasToolResult = parsed.some(
-      (block: any) => block?.type === 'tool_result'
-    );
-    if (!hasToolResult) continue;
-
-    toolResultCount++;
-    if (toolResultCount <= keepFull) continue;
-
-    // Truncate tool result content in this message.
-    // For image results (content is an array), strip the image and keep only text.
-    let changed = false;
-    const compressed = parsed.map((block: any) => {
-      if (block?.type !== 'tool_result') return block;
-
-      // Image tool_result: content is an array with image + text blocks
-      if (Array.isArray(block.content)) {
-        changed = true;
-        const textParts = block.content
-          .filter((b: any) => b?.type === 'text' && b?.text)
-          .map((b: any) => b.text)
-          .join('\n');
-        return { ...block, content: textParts || '[screenshot — image stripped from history]' };
-      }
-
-      if (
-        typeof block.content === 'string' &&
-        block.content.length > MAX_TOOL_RESULT_IN_HISTORY
-      ) {
-        changed = true;
-        return { ...block, content: truncateForHistory(block.content) };
-      }
-      return block;
-    });
-
-    if (changed) {
-      const newMsg = { ...msg, content: JSON.stringify(compressed) };
-      messages[i] = newMsg;
-      compressedMessages.add(newMsg);
-    } else {
-      // Mark as checked even if no changes needed — skip JSON.parse next time
-      compressedMessages.add(msg);
-    }
+function appendUniqueResponsePart(parts: string[], part: string): void {
+  const incoming = part.trim();
+  if (!incoming) return;
+  if (parts.length === 0) {
+    parts.push(incoming);
+    return;
   }
 
-  // ---- PHASE 2: Compress old tool_use INPUTS (assistant messages) ----
-  // File writes, shell commands, etc. embed full file contents in tool_use input.
-  // After the tool completes, the LLM doesn't need the full input — just a summary.
-  // This is the #1 source of context bloat for multi-file write tasks.
-  const TOOL_USE_INPUT_MAX = 1500; // chars to keep from old tool_use inputs
-  const BULKY_TOOLS = new Set(['file_write', 'file_edit', 'shell_exec', 'create_document']);
-  let toolUseCount = 0;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role !== 'assistant') continue;
-    if (compressedMessages.has(msg)) {
-      toolUseCount++;
-      continue;
-    }
-
-    let parsed: unknown[];
-    try {
-      parsed = JSON.parse(msg.content);
-    } catch {
-      // Assistant messages might be plain text (final responses)
-      continue;
-    }
-    if (!Array.isArray(parsed)) continue;
-
-    const hasToolUse = parsed.some((block: any) => block?.type === 'tool_use');
-    if (!hasToolUse) continue;
-
-    toolUseCount++;
-    // Keep the last N tool_use messages at full size too (model-tier aware)
-    if (toolUseCount <= keepFull) continue;
-
-    let changed = false;
-    const compressed = parsed.map((block: any) => {
-      if (block?.type !== 'tool_use') return block;
-      if (!BULKY_TOOLS.has(block.name)) return block;
-
-      const input = block.input;
-      if (!input || typeof input !== 'object') return block;
-
-      // Compress file_write: keep path + mode, replace content with byte count summary.
-      // After a file is written, the conversation only needs to know WHAT was written WHERE,
-      // not the full content. This is the #1 cause of context bloat in multi-file sessions.
-      if (block.name === 'file_write' && typeof input.content === 'string' && input.content.length > 200) {
-        changed = true;
-        const lineCount = (input.content.match(/\n/g) || []).length + 1;
-        return {
-          ...block,
-          input: {
-            path: input.path,
-            mode: input.mode,
-            content: `[written: ${input.content.length} chars, ~${lineCount} lines]`,
-          },
-        };
-      }
-
-      // Compress file_edit: keep path, aggressive truncate old/new strings
-      if (block.name === 'file_edit') {
-        let editChanged = false;
-        const newInput = { ...input };
-        if (typeof input.old_string === 'string' && input.old_string.length > 200) {
-          newInput.old_string = input.old_string.slice(0, 100) + `\n[... ${input.old_string.length} chars total]`;
-          editChanged = true;
-        }
-        if (typeof input.new_string === 'string' && input.new_string.length > 200) {
-          newInput.new_string = input.new_string.slice(0, 100) + `\n[... ${input.new_string.length} chars total]`;
-          editChanged = true;
-        }
-        if (editChanged) {
-          changed = true;
-          return { ...block, input: newInput };
-        }
-      }
-
-      // Compress shell_exec: truncate long commands
-      if (block.name === 'shell_exec' && typeof input.command === 'string' && input.command.length > TOOL_USE_INPUT_MAX) {
-        changed = true;
-        return {
-          ...block,
-          input: {
-            ...input,
-            command: input.command.slice(0, TOOL_USE_INPUT_MAX) + `\n[... truncated ...]`,
-          },
-        };
-      }
-
-      // Compress create_document: keep filename/format, replace content with summary
-      if (block.name === 'create_document' && typeof input.content === 'string' && input.content.length > 200) {
-        changed = true;
-        return {
-          ...block,
-          input: {
-            filename: input.filename,
-            format: input.format,
-            title: input.title,
-            content: `[document created: ${input.content.length} chars]`,
-          },
-        };
-      }
-
-      return block;
-    });
-
-    if (changed) {
-      const newMsg = { ...msg, content: JSON.stringify(compressed) };
-      messages[i] = newMsg;
-      compressedMessages.add(newMsg);
-    } else {
-      compressedMessages.add(msg);
-    }
+  const current = parts.join('\n').trim();
+  if (!current) {
+    parts.push(incoming);
+    return;
   }
+
+  // Fully duplicated continuation chunk.
+  if (current.includes(incoming)) return;
+
+  // If the model restarts and sends the full response again, keep the newer one.
+  if (incoming.includes(current) && incoming.length > current.length) {
+    parts.splice(0, parts.length, incoming);
+    return;
+  }
+
+  // Trim overlap when continuation starts with already-emitted suffix.
+  const overlap = findMaxOverlapSuffixPrefix(current, incoming);
+  if (overlap > 0) {
+    const remainder = incoming.slice(overlap).trim();
+    if (remainder) parts.push(remainder);
+    return;
+  }
+
+  parts.push(incoming);
 }
 
-/**
- * Emergency compression — when context exceeds ~80K tokens, aggressively
- * truncate ALL tool results and tool_use inputs except the very last message.
- * This is a safety valve to prevent API timeouts on Opus.
- */
-function emergencyCompressMessages(messages: Message[]): void {
-  const EMERGENCY_MAX = 800; // chars per tool result/input — very aggressive
-  let compressed = 0;
+function dedupeFinalResponseText(text: string): string {
+  if (!text) return '';
 
-  for (let i = 0; i < messages.length - 1; i++) {
-    const msg = messages[i];
-    if (typeof msg.content !== 'string' || msg.content.length <= EMERGENCY_MAX) continue;
-
-    let parsed: unknown[];
-    try { parsed = JSON.parse(msg.content); } catch { continue; }
-    if (!Array.isArray(parsed)) continue;
-
-    let changed = false;
-    const newBlocks = parsed.map((block: any) => {
-      if (block?.type === 'tool_result' && typeof block.content === 'string' && block.content.length > EMERGENCY_MAX) {
-        changed = true;
-        compressed++;
-        return { ...block, content: block.content.slice(0, EMERGENCY_MAX) + '\n[... emergency truncated ...]' };
-      }
-      if (block?.type === 'tool_use' && block.input) {
-        const inputStr = JSON.stringify(block.input);
-        if (inputStr.length > EMERGENCY_MAX * 2) {
-          changed = true;
-          compressed++;
-          // Keep tool name and a summary of the input
-          const summary: Record<string, unknown> = {};
-          for (const [k, v] of Object.entries(block.input as Record<string, unknown>)) {
-            if (typeof v === 'string' && v.length > 200) {
-              summary[k] = v.slice(0, 200) + `... [${v.length} chars truncated]`;
-            } else {
-              summary[k] = v;
-            }
-          }
-          return { ...block, input: summary };
-        }
-      }
-      return block;
-    });
-
-    if (changed) {
-      messages[i] = { ...msg, content: JSON.stringify(newBlocks) };
-      compressedMessages.add(messages[i]);
-    }
+  // Remove duplicate paragraphs while preserving order.
+  const paragraphs = text.split(/\n{2,}/);
+  const seen = new Set<string>();
+  const uniqueParagraphs: string[] = [];
+  for (const paragraph of paragraphs) {
+    const trimmed = paragraph.trim();
+    if (!trimmed) continue;
+    const fp = normalizeTextFingerprint(trimmed);
+    if (trimmed.length > 24 && seen.has(fp)) continue;
+    seen.add(fp);
+    uniqueParagraphs.push(trimmed);
   }
 
-  if (compressed > 0) {
-    const log = createLogger('tool-loop');
-    log.info(`[EMERGENCY] Compressed ${compressed} blocks to prevent context overflow`);
+  const joined = uniqueParagraphs.join('\n\n');
+  const normalized = joined.replace(/\s+/g, ' ').trim();
+
+  // If text is repeated back-to-back, keep one copy.
+  const half = Math.floor(normalized.length / 2);
+  if (
+    normalized.length > 200 &&
+    normalized.length % 2 === 0 &&
+    normalizeTextFingerprint(normalized.slice(0, half)) === normalizeTextFingerprint(normalized.slice(half))
+  ) {
+    return normalized.slice(0, half).trim();
   }
+
+  return joined.trim();
+}
+
+function shouldUseSimpleBrowserExecutor(
+  enriched: ReturnType<typeof classifyEnriched>,
+  userMessage: string,
+): boolean {
+  if (enriched.intent !== 'tools') return false;
+  if (enriched.toolClass === 'local') return false;
+  const isDirectMailIntent = SIMPLE_MAIL_INTENT_RE.test(userMessage);
+  if (enriched.strategy.archetype !== 'page-read' && !isDirectMailIntent) return false;
+  if (enriched.strategy.score < SIMPLE_BROWSER_EXECUTOR_MIN_SCORE && !isDirectMailIntent) return false;
+  if (!SIMPLE_BROWSER_READ_INTENT_RE.test(userMessage)) return false;
+  if (SIMPLE_BROWSER_INTERACTIVE_RE.test(userMessage)) return false;
+  return true;
+}
+
+function inferSimpleExecutorUrl(
+  userMessage: string,
+  extractedUrl?: string,
+  currentUrl?: string,
+): string | null {
+  const lower = userMessage.toLowerCase();
+  // Mail intents must win over a generic extracted host like google.com.
+  if (/\b(yahoo|yahoo mail)\b/.test(lower)) return 'https://mail.yahoo.com';
+  if (/\b(gmail|google mail)\b/.test(lower)) return 'https://mail.google.com';
+  if (/\b(outlook|hotmail|live mail)\b/.test(lower)) return 'https://outlook.live.com/mail';
+
+  if (extractedUrl && /^https?:\/\//i.test(extractedUrl)) return extractedUrl;
+
+  const domainMatch = userMessage.match(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/i);
+  if (domainMatch) return `https://${domainMatch[0]}`;
+  if (currentUrl) return currentUrl;
+  return null;
 }
 
 async function executeTool(
@@ -971,6 +999,11 @@ export class ToolLoop {
   private hasStreamedText = false;
   /** Tracks consecutive failures per tool+target to detect repeated errors. */
   private failureTracker = new Map<string, { count: number; lastError: string }>();
+  /** Per-run trace metadata for auto executor promotion/analytics. */
+  private runTraceMeta: RunTraceMeta | null = null;
+  private runFreshInputTokens = 0;
+  private runCachedInputTokens = 0;
+  private runOutputTokens = 0;
 
   // ---- Heartbeat: keeps thinking indicator alive during long runs ----
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -1072,6 +1105,198 @@ export class ToolLoop {
     }
   }
 
+  private async tryRegisteredExecutor(
+    userMessage: string,
+    enriched: ReturnType<typeof classifyEnriched>,
+    totalStart: number,
+  ): Promise<string | null> {
+    await llmExecutorRegistry.ensureLoaded();
+    const currentUrl = getActiveTabUrl() || undefined;
+    const matchInput = {
+      userMessage,
+      archetype: enriched.strategy.archetype,
+      toolClass: enriched.toolClass,
+      score: enriched.strategy.score,
+      currentUrl,
+      extractedUrl: enriched.strategy.extractedParams.url,
+    };
+
+    const spec = llmExecutorRegistry.match(matchInput);
+    if (!spec) return null;
+
+    const mode = llmExecutorRegistry.getMode();
+    if (mode === 'shadow') {
+      log.info(`[ExecutorRegistry] Shadow match ${spec.id} — not executing`);
+      return null;
+    }
+    if (mode !== 'live') return null;
+
+    if (this.runTraceMeta) this.runTraceMeta.executorId = spec.id;
+    log.info(`[ExecutorRegistry] Executing ${spec.id} (${spec.steps.length} steps)`);
+
+    const vars = llmExecutorRegistry.buildTemplateVars(matchInput);
+    const requiresTargetUrl = spec.steps.some((step) =>
+      JSON.stringify(step.inputTemplate).includes('{{target_url}}')
+    );
+    if (requiresTargetUrl && !vars.target_url) {
+      log.warn(`[ExecutorRegistry] ${spec.id} requires target_url but none was inferred`);
+      return null;
+    }
+    const requiresTargetPath = spec.steps.some((step) =>
+      JSON.stringify(step.inputTemplate).includes('{{target_path}}')
+    );
+    if (requiresTargetPath && !vars.target_path) {
+      log.warn(`[ExecutorRegistry] ${spec.id} requires target_path but none was inferred`);
+      return null;
+    }
+
+    const outputs: string[] = [];
+    let executedTools = 0;
+
+    for (const step of spec.steps) {
+      const resolvedInput = resolveExecutorTemplate(step.inputTemplate, vars);
+      this.currentPhase = 'tools-running';
+      this.emitThinking(`Running ${step.toolName}...`);
+      const result = await this.runToolTask({
+        toolCall: {
+          id: randomUUID(),
+          name: step.toolName,
+          input: resolvedInput,
+        },
+      });
+      executedTools += 1;
+      outputs.push(`${step.toolName}:\n${result.content}`);
+      if (/^Error:/i.test(result.content) || /No active page/i.test(result.content)) {
+        log.warn(`[ExecutorRegistry] ${spec.id} step failed (${step.toolName}); falling back to LLM loop`);
+        return null;
+      }
+    }
+
+    let finalText = outputs.join('\n\n').slice(0, 1800);
+    if (spec.postProcess.summarizeWithLlm) {
+      this.currentPhase = 'synthesizing';
+      this.emitThinking('Summarizing...');
+      try {
+        const completed = await this.client.complete(
+          [{
+            role: 'user',
+            content:
+              `User request:\n${userMessage}\n\n` +
+              `Executor results:\n${outputs.join('\n\n')}\n\n` +
+              'Write the final response to the user. Be concise, specific, and action-oriented.',
+          }],
+          {
+            model: this.client.getModel(),
+            maxTokens: Math.min(spec.postProcess.maxTokens || 900, this.limits.forceFinalMaxTokens),
+          }
+        );
+        finalText = (completed.text || '').trim() || finalText;
+        this.runFreshInputTokens += completed.usage?.inputTokens || 0;
+        this.runCachedInputTokens += (completed.usage?.cacheReadInputTokens || 0) + (completed.usage?.cacheCreationInputTokens || 0);
+        this.runOutputTokens += completed.usage?.outputTokens || 0;
+      } catch (err: any) {
+        log.warn(`[ExecutorRegistry] ${spec.id} synthesis failed: ${err?.message || err}`);
+      }
+    }
+
+    this.stopHeartbeat();
+    this.emitThinking('');
+    this.emitToolActivitySummary(finalText);
+    const totalMs = performance.now() - totalStart;
+    this.emitToolLoopComplete(executedTools, totalMs, 0);
+    return finalText;
+  }
+
+  private async trySimpleBrowserExecutor(
+    userMessage: string,
+    enriched: ReturnType<typeof classifyEnriched>,
+    totalStart: number,
+  ): Promise<string | null> {
+    if (!shouldUseSimpleBrowserExecutor(enriched, userMessage)) return null;
+    if (this.runTraceMeta) this.runTraceMeta.executorId = 'deterministic-simple-browser';
+
+    const currentUrl = getActiveTabUrl() || undefined;
+    const targetUrl = inferSimpleExecutorUrl(
+      userMessage,
+      enriched.strategy.extractedParams.url,
+      currentUrl,
+    );
+    if (!targetUrl && !currentUrl) return null;
+
+    log.info(`[DeterministicExecutor] simple-browser (archetype=${enriched.strategy.archetype}, score=${enriched.strategy.score.toFixed(2)}) target=${targetUrl || currentUrl || '-'}`);
+    const stepOutputs: string[] = [];
+    let executedTools = 0;
+
+    if (targetUrl) {
+      this.currentPhase = 'tools-running';
+      this.emitThinking('Opening page...');
+      const navResult = await this.runToolTask({
+        toolCall: {
+          id: randomUUID(),
+          name: 'browser_navigate',
+          input: { url: targetUrl },
+        },
+      });
+      executedTools += 1;
+      stepOutputs.push(`browser_navigate:\n${navResult.content}`);
+      if (/^Error:/i.test(navResult.content) || /No active page/i.test(navResult.content)) {
+        log.warn('[DeterministicExecutor] navigate failed; falling back to LLM loop');
+        return null;
+      }
+    }
+
+    this.currentPhase = 'tools-running';
+    this.emitThinking('Reading page...');
+    const readResult = await this.runToolTask({
+      toolCall: {
+        id: randomUUID(),
+        name: 'browser_read_page',
+        input: {},
+      },
+    });
+    executedTools += 1;
+    stepOutputs.push(`browser_read_page:\n${readResult.content}`);
+    if (/^Error:/i.test(readResult.content) || /No active page/i.test(readResult.content)) {
+      log.warn('[DeterministicExecutor] read failed; falling back to LLM loop');
+      return null;
+    }
+
+    this.currentPhase = 'synthesizing';
+    this.emitThinking('Summarizing...');
+    const synthesisPrompt =
+      `User request:\n${userMessage}\n\n` +
+      `Deterministic browser executor results:\n${stepOutputs.join('\n\n')}\n\n` +
+      'Write the final response to the user. Be concise and specific. If inbox/email status is visible, report it clearly.';
+
+    let finalText = '';
+    try {
+      const completed = await this.client.complete(
+        [{ role: 'user', content: synthesisPrompt }],
+        {
+          model: this.client.getModel(),
+          maxTokens: Math.min(1024, this.limits.forceFinalMaxTokens),
+        }
+      );
+      finalText = (completed.text || '').trim();
+      this.runFreshInputTokens += completed.usage?.inputTokens || 0;
+      this.runCachedInputTokens += (completed.usage?.cacheReadInputTokens || 0) + (completed.usage?.cacheCreationInputTokens || 0);
+      this.runOutputTokens += completed.usage?.outputTokens || 0;
+    } catch (err: any) {
+      log.warn(`[DeterministicExecutor] synthesis failed: ${err?.message || err}`);
+    }
+
+    if (!finalText) {
+      finalText = `Completed browser check.\n\n${readResult.content.slice(0, 1800)}`;
+    }
+
+    this.stopHeartbeat();
+    this.emitThinking('');
+    this.emitToolActivitySummary(finalText);
+    const totalMs = performance.now() - totalStart;
+    this.emitToolLoopComplete(executedTools, totalMs, 0);
+    return finalText;
+  }
+
   async run(
     userMessage: string,
     history: Message[],
@@ -1091,6 +1316,10 @@ export class ToolLoop {
     this.activityLog = [];
     this.hasStreamedText = false;
     this.failureTracker.clear();
+    this.runTraceMeta = null;
+    this.runFreshInputTokens = 0;
+    this.runCachedInputTokens = 0;
+    this.runOutputTokens = 0;
     // Only manage session invalidation for interactive loops (no isolatedPage).
     // Headless loops with isolated pages don't share the BrowserView CDP session.
     if (!this._isolatedPage) {
@@ -1098,6 +1327,7 @@ export class ToolLoop {
     }
     this.thinkingState.reset(); // Fresh per-instance thinking state
     resetSequentialThinking(); // Also reset legacy global state for interactive loops
+    await llmExecutorRegistry.ensureLoaded();
     // Refresh model limits at start of every run (model may have changed since construction)
     this.limits = getModelLimits(this.client.getModel());
     log.info(`[ModelLimits] ${this.client.getModel()}: maxOutput=${this.limits.maxOutputTokens} histBudget=${this.limits.historyTokenBudget} ttfb=${this.limits.ttfbTimeoutMs}ms heartbeat=${this.limits.heartbeatIntervalMs}ms maxTools=${this.limits.maxToolCalls} maxIter=${this.limits.maxToolIterations} keepFull=${this.limits.keepFullToolResults}`);
@@ -1137,8 +1367,12 @@ export class ToolLoop {
     const histStart = performance.now();
     const messages = this.trimHistory(history);
 
-    // Compress old tool results in history BEFORE first API call
-    compressOldToolResults(messages, this.limits.keepFullToolResults);
+    // Compress old tool results in history BEFORE first API call.
+    // Gemini benefits from a tighter carryover window to keep input tokens down.
+    const keepFullToolResults = this.client.getModel().startsWith('gemini')
+      ? Math.min(this.limits.keepFullToolResults, 1)
+      : this.limits.keepFullToolResults;
+    compressOldToolResults(messages, keepFullToolResults);
 
     // Prepend document text to the user message so the LLM sees document content
     let augmentedMessage = userMessage;
@@ -1177,6 +1411,14 @@ export class ToolLoop {
         : null,
       toolClass: enriched.toolClass,
     };
+    this.runTraceMeta = {
+      userMessage,
+      archetype: enriched.strategy.archetype,
+      toolClass: enriched.toolClass,
+      score: enriched.strategy.score,
+      model: this.client.getModel(),
+      provider: getModelProvider(this.client.getModel()),
+    };
     const mediaExtractUrl = enriched.strategy.extractedParams.url;
     const mediaExtractPreferredTool = enriched.strategy.extractedParams.fastPathTool;
     const mediaExtractOutputDir = enriched.strategy.extractedParams.outputDir;
@@ -1198,6 +1440,26 @@ export class ToolLoop {
 
     const setupMs = performance.now() - totalStart;
     if (setupMs > 10) log.info(`[Perf] Pre-API setup: ${setupMs.toFixed(1)}ms (prompt=${promptMs.toFixed(1)} hist=${histMs.toFixed(1)} classify=${(performance.now() - totalStart - promptMs - histMs).toFixed(1)})`);
+
+    const registryExecutorResult = await this.tryRegisteredExecutor(
+      userMessage,
+      enriched,
+      totalStart,
+    );
+    if (registryExecutorResult !== null) {
+      return registryExecutorResult;
+    }
+
+    // DETERMINISTIC SIMPLE BROWSER EXECUTOR — for high-confidence navigate/read requests.
+    // Still uses one LLM synthesis pass for final user-facing wording.
+    const simpleExecutorResult = await this.trySimpleBrowserExecutor(
+      userMessage,
+      enriched,
+      totalStart,
+    );
+    if (simpleExecutorResult !== null) {
+      return simpleExecutorResult;
+    }
 
     // DETERMINISTIC FAST PATH — bypass LLM entirely for known CLI tasks
     if (isMediaExtractHighConfidence && mediaExtractUrl) {
@@ -1222,7 +1484,7 @@ export class ToolLoop {
             const result = await runYtDlpWithCookies(mediaExtractUrl, safeCmd);
             const totalMs = performance.now() - totalStart;
             perfLog('media-extract', 'total', totalMs, { tool: 'yt-dlp', success: true });
-            strategyCache.record(cacheKey, ['shell_exec'], 0, totalMs, true);
+            strategyCache.record(cacheKey, ['shell_exec'], 0, totalMs, true, result);
             this.stopHeartbeat();
             this.emitThinking('');
             this.emitToolLoopComplete(1, totalMs, 0);
@@ -1264,7 +1526,7 @@ export class ToolLoop {
               timeout: safeCmd.timeoutMs / 1000,
             });
             const totalMs = performance.now() - totalStart;
-            strategyCache.record(cacheKey, ['shell_exec'], 0, totalMs, true);
+            strategyCache.record(cacheKey, ['shell_exec'], 0, totalMs, true, result);
             this.stopHeartbeat();
             this.emitThinking('');
             this.emitToolLoopComplete(1, totalMs, 0);
@@ -1310,9 +1572,24 @@ export class ToolLoop {
     const llmStatsByIteration: IterationLlmStats[] = [];
     /** Track all tool names used across iterations for strategy cache. */
     const allToolNamesUsed: string[] = [];
+    let toolExposureTier: 0 | 1 | 2 = 0;
+    const singlePassPageRead =
+      enriched.strategy.archetype === 'page-read' &&
+      enriched.strategy.score >= PAGE_READ_SINGLE_PASS_MIN_SCORE;
+    let lockedToolNames: Set<string> | null = null;
+    let toolsetUnlockedAfterFailure = false;
+    let totalInputTokensThisRun = 0;
+    let noPromptCacheMode = false;
+    let pageReadEvidenceReady = false;
+    let pageReadReadAttempts = 0;
+    let pageReadFinalizeQueued = false;
 
     const MAX_TOOL_CALLS = this.limits.maxToolCalls;
     let maxIterations = this.limits.maxToolIterations;
+    if (singlePassPageRead) {
+      maxIterations = Math.min(maxIterations, 4);
+      log.info('[PageRead] Single-pass optimization enabled (navigate -> read -> finalize).');
+    }
     for (let iteration = 0; iteration < maxIterations; iteration++) {
       if (this.aborted) {
         this.emitThinking('');
@@ -1361,6 +1638,7 @@ export class ToolLoop {
           this.emitThinking('');
           this.emitToolActivitySummary(text);
           const totalMs = performance.now() - totalStart; log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${toolCallCount}`); perfLog("tool-loop", "total-wall-time", totalMs, { iterations: iteration + 1, toolCalls: toolCallCount });
+          this.emitToolLoopComplete(toolCallCount, totalMs, toolFailures);
           return text;
         }
       }
@@ -1374,54 +1652,89 @@ export class ToolLoop {
         );
       }
 
-      // Deterministic intent router: on the FIRST iteration (no tools used yet),
-      // classify the user message. If it's purely conversational, skip tool
-      // definitions entirely — saves ~3000-4000 tokens and speeds up the API call.
+      // Deterministic intent router + progressive tool exposure:
+      // tier 0: strict class-filtered tools
+      // tier 1: class-filtered + bridge tools
+      // tier 2: full toolset
       let tools: typeof ALL_TOOLS | [] = [];
       if (toolCallCount >= MAX_TOOL_CALLS) {
         tools = [];
+      } else if (singlePassPageRead && pageReadFinalizeQueued) {
+        tools = [];
+        systemPrompt = minimalStatic;
+        log.info('[PageRead] Finalization queued — skipping tool definitions.');
       } else if (iteration === 0 && enriched.intent === 'chat-only') {
         tools = [];
         systemPrompt = minimalStatic; // Use minimal prompt for chat-only (~800 tokens vs ~2K)
         log.info('Intent router: chat-only — using minimal prompt, skipping tool definitions');
         perfLog('intent-router', 'route-chat-only', 0, { message: augmentedMessage.slice(0, 80) });
       } else {
-        // On first iteration, try to narrow the tool set by intent class.
-        // After iteration 0, always provide all tools (the LLM may need both).
-        if (iteration === 0) {
-          const toolClass = enriched.toolClass;
-          let filteredTools = ALL_TOOLS as typeof ALL_TOOLS;
-          if (toolClass === 'browser') {
-            const ALWAYS_INCLUDE_LOCAL = new Set(['create_document']);
-            filteredTools = ALL_TOOLS.filter(t => !LOCAL_TOOL_NAMES.has(t.name) || t.name === 'shell_exec' || ALWAYS_INCLUDE_LOCAL.has(t.name) || TASK_TOOL_NAMES.has(t.name) || ARCHIVE_TOOL_NAMES.has(t.name));
-            log.info(`Intent router: browser-only — ${filteredTools.length} tools (skipped ${ALL_TOOLS.length - filteredTools.length} local, kept task tools)`);
-          } else if (toolClass === 'local') {
-            filteredTools = ALL_TOOLS.filter(t => LOCAL_TOOL_NAMES.has(t.name) || t.name === 'sequential_thinking' || TASK_TOOL_NAMES.has(t.name) || ARCHIVE_TOOL_NAMES.has(t.name));
-            log.info(`Intent router: local-only — ${filteredTools.length} tools (skipped ${ALL_TOOLS.length - filteredTools.length} browser, kept task tools)`);
-          }
-
-          // If archetype says skip browser tools, additionally filter
-          if (enriched.strategy.skipBrowserTools && toolClass !== 'local') {
-            filteredTools = filteredTools.filter(t => !t.name.startsWith('browser_') || t.name === 'browser_search' || t.name === 'browser_search_rich');
-            log.info(`Archetype ${enriched.strategy.archetype}: filtered to ${filteredTools.length} tools (browser tools skipped)`);
-          }
-
-          if (enriched.strategy.archetype === 'media-extract') {
-            filteredTools = filterMediaExtractTools(filteredTools, mediaExtractAuthFallbackHint);
-            log.info(`Archetype media-extract: restricted browser tools to non-visual read/extract (count=${filteredTools.length})`);
-          }
-
-          tools = filteredTools;
-        } else {
-          tools = ALL_TOOLS;
-          if (enriched.strategy.archetype === 'media-extract') {
-            tools = filterMediaExtractTools(tools as typeof ALL_TOOLS, mediaExtractAuthFallbackHint);
-            log.info(`Archetype media-extract: restricted browser tools to non-visual read/extract (count=${tools.length})`);
-          }
+        if (iteration > 0 && toolExposureTier === 0 && !noPromptCacheMode) {
+          toolExposureTier = 1;
         }
+
+        const toolClass = enriched.toolClass;
+        let filteredTools =
+          toolExposureTier === 0
+            ? applyToolClassFilter(toolClass)
+            : toolExposureTier === 1
+              ? applyExpandedClassFilter(toolClass)
+              : (ALL_TOOLS as typeof ALL_TOOLS);
+
+        if (toolExposureTier === 0) {
+          if (toolClass === 'browser') {
+            log.info(`Intent router: browser-only (tier=0) — ${filteredTools.length} tools (skipped ${ALL_TOOLS.length - filteredTools.length})`);
+          } else if (toolClass === 'local') {
+            log.info(`Intent router: local-only (tier=0) — ${filteredTools.length} tools (skipped ${ALL_TOOLS.length - filteredTools.length})`);
+          } else {
+            log.info(`Intent router: all-tools (tier=0) — ${filteredTools.length} tools`);
+          }
+        } else if (toolExposureTier === 1) {
+          log.info(`Intent router: expanded class set (tier=1) — ${filteredTools.length}/${ALL_TOOLS.length} tools`);
+        } else {
+          log.info(`Intent router: full set (tier=2) — ${ALL_TOOLS.length} tools`);
+        }
+
+        // If archetype says skip browser tools, additionally filter
+        if (enriched.strategy.skipBrowserTools && toolClass !== 'local') {
+          filteredTools = filteredTools.filter(t => !t.name.startsWith('browser_') || t.name === 'browser_search' || t.name === 'browser_search_rich');
+          log.info(`Archetype ${enriched.strategy.archetype}: filtered to ${filteredTools.length} tools (browser tools skipped)`);
+        }
+
+        if (enriched.strategy.archetype === 'media-extract') {
+          filteredTools = filterMediaExtractTools(filteredTools, mediaExtractAuthFallbackHint);
+          log.info(`Archetype media-extract: restricted browser tools to non-visual read/extract (count=${filteredTools.length})`);
+        }
+
+        if (singlePassPageRead) {
+          filteredTools = filteredTools.filter((t) => PAGE_READ_MINIMAL_TOOL_NAMES.has(t.name));
+          log.info(`Archetype page-read: reduced to minimal toolset (${filteredTools.length} tools)`);
+        }
+
+        tools = filteredTools;
       }
 
       tools = filterToolsForBrowserHealth(tools);
+      if (noPromptCacheMode) {
+        const before = tools.length;
+        tools = optimizeToolsForUncachedRuntime(tools);
+        if (tools.length !== before) {
+          log.info(`[UncachedRuntime] Reduced tools ${before} -> ${tools.length}`);
+        }
+        if (iteration > 0) {
+          systemPrompt = minimalStatic;
+        }
+      }
+      if (lockedToolNames) {
+        const before = tools.length;
+        tools = tools.filter((t) => lockedToolNames!.has(t.name)) as typeof tools;
+        if (tools.length !== before) {
+          log.info(`[ToolSetLock] Reused locked toolset (${tools.length}/${before})`);
+        }
+      } else if (tools.length > 0 && enriched.intent === 'tools') {
+        lockedToolNames = new Set(tools.map((t) => t.name));
+        log.info(`[ToolSetLock] Locked ${lockedToolNames.size} tools for this run`);
+      }
 
       const browserHealthStatus = getBrowserStatus().status;
       if (!browserDegradedHintInjected && (browserHealthStatus === 'error' || browserHealthStatus === 'busy')) {
@@ -1446,12 +1759,11 @@ export class ToolLoop {
 
       // Compress old tool results before sending — keeps last N at full size (model-tier aware),
       // truncates everything older to ~1500 chars. Saves 50-70% input tokens on later iterations.
-      compressOldToolResults(messages, this.limits.keepFullToolResults);
+      compressOldToolResults(messages, keepFullToolResults);
 
       // Context size check — estimate chars, warn if huge, emergency compress if needed
       // Thresholds are model-tier aware: Haiku triggers much earlier than Opus.
-      const estimatedChars = messages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
-      const estimatedTokens = Math.ceil(estimatedChars / 4); // rough char-to-token ratio
+      const estimatedTokens = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
       if (estimatedTokens > this.limits.emergencyCompressionThreshold) {
         log.warn(`[CONTEXT] Estimated ${estimatedTokens} tokens (limit ${this.limits.emergencyCompressionThreshold}) — emergency compression`);
         emergencyCompressMessages(messages);
@@ -1530,6 +1842,16 @@ export class ToolLoop {
       clearInterval(heartbeat);
       const apiDurationMs = performance.now() - apiStart;
       const { inputTokens: rIn, outputTokens: rOut, cacheReadInputTokens: cRead, cacheCreationInputTokens: cWrite } = response.usage;
+      totalInputTokensThisRun += (rIn || 0) + (cRead || 0) + (cWrite || 0);
+      this.runFreshInputTokens += rIn || 0;
+      this.runCachedInputTokens += (cRead || 0) + (cWrite || 0);
+      this.runOutputTokens += rOut || 0;
+      if ((cRead || 0) > 0 || (cWrite || 0) > 0) {
+        noPromptCacheMode = false;
+      } else if (iteration === 0) {
+        noPromptCacheMode = true;
+        log.info('[UncachedRuntime] No cache signals detected on first call; enabling compact uncached mode.');
+      }
       llmStatsByIteration.push({
         durationMs: apiDurationMs,
         inputTokens: rIn || 0,
@@ -1588,6 +1910,29 @@ export class ToolLoop {
 
       let toolCalls = this.extractToolCalls(response);
       const responseText = this.extractText(response).trim();
+      if (
+        singlePassPageRead &&
+        toolCalls.length > 0 &&
+        totalInputTokensThisRun > PAGE_READ_TOTAL_INPUT_BUDGET
+      ) {
+        log.warn(`[PageRead] Total input ${totalInputTokensThisRun} exceeded budget ${PAGE_READ_TOTAL_INPUT_BUDGET} — forcing final answer.`);
+        const assistantContent = response.content && response.content.length > 0
+          ? response.content
+          : [{ type: 'text', text: responseText || '' }];
+        messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
+        messages.push(makeMessage(
+          'user',
+          '[SYSTEM: Stop calling tools. Use the gathered page state and provide the final answer now in concise form.]'
+        ));
+        const text = await this.forceFinalResponseAtToolLimit(messages, systemPrompt, systemDynamic);
+        this.stopHeartbeat();
+        this.emitThinking('');
+        this.emitToolActivitySummary(text);
+        const totalMs = performance.now() - totalStart;
+        log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${toolCallCount}`);
+        this.emitToolLoopComplete(toolCallCount, totalMs, toolFailures);
+        return text;
+      }
 
       // Handle truncated tool calls — when max_tokens cuts off a file_write/create_document
       // mid-generation, the client recovers the partial JSON and flags it with _truncated.
@@ -1653,6 +1998,11 @@ export class ToolLoop {
           messages.push(makeMessage('user',
             '[System] ERROR: You did NOT call the task_create tool. You wrote a text response instead. The task was NOT created. You MUST call the task_create tool NOW. Do not respond with text — use the tool.'
           ));
+          if (toolExposureTier < 2) {
+            toolExposureTier = (toolExposureTier + 1) as 0 | 1 | 2;
+            log.warn(`[ToolExposure] Escalating tier to ${toolExposureTier} after task tool miss`);
+          }
+          this.emitStreamReset();
           // Clear streamed text so the retry response replaces it
           finalResponseParts.length = 0;
           this.hasStreamedText = false;
@@ -1677,6 +2027,11 @@ export class ToolLoop {
           messages.push(makeMessage('user',
             '[System] CORRECTION: Your previous response is WRONG. You DO have full browser control, local system access via shell_exec, and file system access. You are NOT a text-based assistant — you are an agent with tools. Review your available tools and USE THEM to fulfill the user\'s request. Do not apologize or ask clarifying questions — take action NOW.'
           ));
+          if (toolExposureTier < 2) {
+            toolExposureTier = (toolExposureTier + 1) as 0 | 1 | 2;
+            log.warn(`[ToolExposure] Escalating tier to ${toolExposureTier} after capability denial`);
+          }
+          this.emitStreamReset();
           finalResponseParts.length = 0;
           this.hasStreamedText = false;
           // Also ensure we're using the full standard prompt, not minimal
@@ -1684,13 +2039,26 @@ export class ToolLoop {
           continue;
         }
 
+        if (enriched.intent === 'tools' && tools.length > 0 && toolExposureTier < 2 && !singlePassPageRead && !noPromptCacheMode) {
+          toolExposureTier = (toolExposureTier + 1) as 0 | 1 | 2;
+          log.warn(`[ToolExposure] Escalating tier to ${toolExposureTier} after no tool calls`);
+          messages.push(makeMessage(
+            'user',
+            '[SYSTEM: You returned text without calling tools. Call the most appropriate available tool(s) now and continue executing the task.]'
+          ));
+          this.emitStreamReset();
+          finalResponseParts.length = 0;
+          this.hasStreamedText = false;
+          continue;
+        }
+
         // Prefer full streamed text when available. Some providers can return
         // a truncated/suffix final text payload even though the stream emitted
         // the complete response.
         if (streamedFullText) {
-          finalResponseParts.push(streamedFullText);
+          appendUniqueResponsePart(finalResponseParts, streamedFullText);
         } else if (responseText) {
-          finalResponseParts.push(responseText);
+          appendUniqueResponsePart(finalResponseParts, responseText);
         }
 
         // If the model was truncated by max_tokens, continue seamlessly.
@@ -1706,7 +2074,7 @@ export class ToolLoop {
           messages.push(
             makeMessage(
               'user',
-              '[SYSTEM: Your previous response was cut off by a token limit. Continue exactly where you left off, with no repetition. Do not re-state what you already said. Finish all remaining required sections.]'
+              '[SYSTEM: Your previous response was cut off by a token limit. Continue exactly where you left off, with no repetition. Do not re-state what you already said. Finish all remaining required sections. Do NOT ask a new question or request more details.]'
             )
           );
           this.emitThinking(`Continuing response (${continuationCount})...`);
@@ -1721,11 +2089,11 @@ export class ToolLoop {
 
         this.stopHeartbeat();
         this.emitThinking('');
-        const finalText = finalResponseParts.join('\n').trim();
+        const finalText = dedupeFinalResponseText(finalResponseParts.join('\n').trim());
         this.emitToolActivitySummary(finalText);
         const totalMs = performance.now() - totalStart; log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${toolCallCount}`); perfLog("tool-loop", "total-wall-time", totalMs, { iterations: iteration + 1, toolCalls: toolCallCount });
         // Record successful strategy for future hint generation
-        strategyCache.record(cacheKey, allToolNamesUsed, iteration + 1, totalMs, true);
+        strategyCache.record(cacheKey, allToolNamesUsed, iteration + 1, totalMs, true, finalText);
         this.emitToolLoopComplete(toolCallCount, totalMs, toolFailures);
         return finalText;
       }
@@ -1852,12 +2220,16 @@ export class ToolLoop {
 
       const resultMap = new Map(results.map((r) => [r.id, r.content]));
       let errorNudge: string | null = null;
+      let hardFailuresThisIteration = 0;
       for (const toolCall of toolCalls) {
         const rawResult = resultMap.get(toolCall.id);
         let resultContent = (rawResult && rawResult.trim() !== '') ? rawResult : 'Tool execution failed';
         const recorded = this.activityLog.find((e) => e.id === toolCall.id);
         if (recorded?.status === 'error' || recorded?.status === 'warning') {
-          if (recorded?.status === 'error') toolFailures += 1;
+          if (recorded?.status === 'error') {
+            toolFailures += 1;
+            hardFailuresThisIteration += 1;
+          }
 
           // Track repeated failures per tool+target to inject recovery guidance
           const target = String(toolCall.input?.command || toolCall.input?.url || toolCall.input?.query || '').slice(0, 80);
@@ -1932,6 +2304,13 @@ export class ToolLoop {
             totalStages: 5,
             error: resultContent.replace('[Error creating document:', '').replace(/\]$/, '').trim(),
           });
+        }
+
+        if (singlePassPageRead && toolCall.name === 'browser_read_page') {
+          pageReadReadAttempts += 1;
+          if (/(?:\bunread\b|\binbox\b|\bfolder\b|\bmail\b|\bmessage\b)/i.test(resultContent)) {
+            pageReadEvidenceReady = true;
+          }
         }
 
         // Detect create_document tool results and emit IPC event
@@ -2019,6 +2398,23 @@ export class ToolLoop {
       if (errorNudge) {
         log.info(`[ErrorRecovery] Injecting nudge: ${errorNudge.slice(0, 100)}`);
         messages.push(makeMessage('user', errorNudge));
+      }
+
+      if (singlePassPageRead && (pageReadEvidenceReady || pageReadReadAttempts >= 1)) {
+        pageReadFinalizeQueued = true;
+        messages.push(makeMessage(
+          'user',
+          '[SYSTEM: Page read completed. Do NOT call more tools. Return the final answer based on the latest page content and clearly state what was found.'
+        ));
+      }
+
+      if (hardFailuresThisIteration > 0 && lockedToolNames && !toolsetUnlockedAfterFailure) {
+        lockedToolNames = null;
+        toolsetUnlockedAfterFailure = true;
+        if (toolExposureTier < 2) {
+          toolExposureTier = (toolExposureTier + 1) as 0 | 1 | 2;
+        }
+        log.warn('[ToolSetLock] Released locked toolset after hard failure to allow recovery.');
       }
     }
 
@@ -2112,6 +2508,7 @@ export class ToolLoop {
         id: toolCall.id,
         name: toolCall.name,
         input: toolCall.input,
+        executorId: this.runTraceMeta?.executorId,
         status: 'skipped',
         startedAt: Date.now(),
         completedAt: Date.now(),
@@ -2162,6 +2559,7 @@ export class ToolLoop {
           id: toolCall.id,
           name: toolCall.name,
           input: toolCall.input,
+          executorId: this.runTraceMeta?.executorId,
           status: 'error',
           error: denyMsg,
           startedAt: Date.now(),
@@ -2211,6 +2609,7 @@ export class ToolLoop {
       id: toolCall.id,
       name: toolCall.name,
       input: toolCall.input,
+      executorId: this.runTraceMeta?.executorId,
       status: 'running',
       startedAt: Date.now(),
     };
@@ -2441,13 +2840,16 @@ export class ToolLoop {
         },
       });
 
-      // Safety net: hard-cap any single tool result to prevent context overflow.
-      // Skip for image results — they contain base64 data sent as image content blocks,
-      // not as text tokens, so they don't inflate the context window the same way.
+      // Safety net: cap tool results before they re-enter model input.
+      // Skip for image results — they are converted into image content blocks.
       const isImageResult = result.startsWith('{"__clawdia_image_result__":true');
-      if (!isImageResult && result.length > MAX_TOOL_RESULT_CHARS) {
-        log.warn(`Tool result from ${toolCall.name} exceeds limit: ${result.length} chars, truncating to ${MAX_TOOL_RESULT_CHARS}`);
-        result = result.slice(0, MAX_TOOL_RESULT_CHARS) + `\n\n[... result truncated from ${result.length} chars to ${MAX_TOOL_RESULT_CHARS} ...]`;
+      if (!isImageResult) {
+        const perToolCap = Math.min(getToolResultInputCap(toolCall.name), MAX_TOOL_RESULT_CHARS);
+        if (result.length > perToolCap) {
+          const originalLength = result.length;
+          log.warn(`Tool result from ${toolCall.name} exceeds cap: ${originalLength} chars, truncating to ${perToolCap}`);
+          result = result.slice(0, perToolCap) + `\n\n[... result truncated from ${originalLength} chars to ${perToolCap} ...]`;
+        }
       }
 
       // Detect shell_exec soft failures — the tool returns a string (no throw)
@@ -2907,7 +3309,42 @@ export class ToolLoop {
     this.emitter.send(IPC_EVENTS.TOOL_STEP_PROGRESS, payload);
   }
 
+  private recordExecutorTrace(totalDuration: number, failures: number): void {
+    if (!this.runTraceMeta) return;
+    const ordered = this.activityLog
+      .slice()
+      .sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+    const steps: ExecutorTraceStep[] = ordered
+      .filter((e) => e.status !== 'running')
+      .map((e) => ({
+        name: e.name,
+        input: (e.input || {}) as Record<string, unknown>,
+        status: (e.status as ExecutorTraceStep['status']) || 'error',
+        durationMs: Number(e.durationMs || 0),
+      }));
+
+    llmExecutorRegistry.recordTrace({
+      ts: Date.now(),
+      userMessage: this.runTraceMeta.userMessage,
+      archetype: this.runTraceMeta.archetype,
+      toolClass: this.runTraceMeta.toolClass,
+      score: this.runTraceMeta.score,
+      provider: this.runTraceMeta.provider,
+      model: this.runTraceMeta.model,
+      durationMs: Math.round(totalDuration),
+      success: failures === 0,
+      executorId: this.runTraceMeta.executorId,
+      tokens: {
+        inputFresh: this.runFreshInputTokens,
+        inputCached: this.runCachedInputTokens,
+        output: this.runOutputTokens,
+      },
+      steps,
+    });
+  }
+
   private emitToolLoopComplete(totalTools: number, totalDuration: number, failures: number): void {
+    this.recordExecutorTrace(totalDuration, failures);
     if (this.emitter.isDestroyed()) return;
     this.emitter.send(IPC_EVENTS.TOOL_LOOP_COMPLETE, { totalTools, totalDuration, failures });
     this.emitTaskEvidenceSummary(totalTools, totalDuration, failures);
@@ -3076,7 +3513,7 @@ export class ToolLoop {
       signal: this.abortController.signal,
       dynamicSystemPrompt: dynamicPrompt,
     });
-    return this.extractText(finalResponse).trim();
+    return dedupeFinalResponseText(this.extractText(finalResponse).trim());
   }
 
   /**
