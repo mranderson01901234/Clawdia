@@ -90,11 +90,6 @@ const MAX_TOOL_ITERATIONS_CEILING = 100;
 const MAX_TOOL_LOOP_WALL_MS = 20 * 60 * 1000; // 20 minutes hard ceiling per run
 const PAGE_READ_TOTAL_INPUT_BUDGET = 25_000;
 const PAGE_READ_SINGLE_PASS_MIN_SCORE = 0.8;
-const SIMPLE_BROWSER_EXECUTOR_MIN_SCORE = 0.75;
-const SIMPLE_BROWSER_READ_INTENT_RE = /\b(navigate|go to|open|visit|check|read|summarize|extract|inbox|email|unread|messages?)\b/i;
-const SIMPLE_BROWSER_INTERACTIVE_RE = /\b(click|type|fill|submit|post|tweet|reply|send|scroll|drag|drop)\b/i;
-const SIMPLE_MAIL_INTENT_RE = /\b(gmail|google mail|yahoo mail|yahoo|outlook|hotmail|live mail|inbox|email)\b/i;
-
 /**
  * Detect when the model falsely claims it lacks capabilities it actually has.
  * Matches phrases like "I don't have the ability to", "I can't access your system",
@@ -123,9 +118,13 @@ import { ARCHIVE_TOOL_DEFINITIONS, executeArchiveTool } from '../archive/tools';
 import { DEEP_RESEARCH_TOOL_DEFINITION, executeDeepResearch } from './agents/research-agent';
 import {
   llmExecutorRegistry,
-  resolveExecutorTemplate,
   type ExecutorTraceStep,
 } from './executor-registry';
+import {
+  tryRegisteredExecutor as tryRegisteredExecutorImpl,
+  trySimpleBrowserExecutor as trySimpleBrowserExecutorImpl,
+  type ExecutorContext,
+} from './executors/loop-integration';
 import type { ArchetypeId } from './task-archetype';
 import {
   ALL_TOOLS,
@@ -387,39 +386,6 @@ function makeMessage(role: Message['role'], content: string): Message {
     content,
     createdAt: new Date().toISOString(),
   };
-}
-
-function shouldUseSimpleBrowserExecutor(
-  enriched: ReturnType<typeof classifyEnriched>,
-  userMessage: string,
-): boolean {
-  if (enriched.intent !== 'tools') return false;
-  if (enriched.toolClass === 'local') return false;
-  const isDirectMailIntent = SIMPLE_MAIL_INTENT_RE.test(userMessage);
-  if (enriched.strategy.archetype !== 'page-read' && !isDirectMailIntent) return false;
-  if (enriched.strategy.score < SIMPLE_BROWSER_EXECUTOR_MIN_SCORE && !isDirectMailIntent) return false;
-  if (!SIMPLE_BROWSER_READ_INTENT_RE.test(userMessage)) return false;
-  if (SIMPLE_BROWSER_INTERACTIVE_RE.test(userMessage)) return false;
-  return true;
-}
-
-function inferSimpleExecutorUrl(
-  userMessage: string,
-  extractedUrl?: string,
-  currentUrl?: string,
-): string | null {
-  const lower = userMessage.toLowerCase();
-  // Mail intents must win over a generic extracted host like google.com.
-  if (/\b(yahoo|yahoo mail)\b/.test(lower)) return 'https://mail.yahoo.com';
-  if (/\b(gmail|google mail)\b/.test(lower)) return 'https://mail.google.com';
-  if (/\b(outlook|hotmail|live mail)\b/.test(lower)) return 'https://outlook.live.com/mail';
-
-  if (extractedUrl && /^https?:\/\//i.test(extractedUrl)) return extractedUrl;
-
-  const domainMatch = userMessage.match(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/i);
-  if (domainMatch) return `https://${domainMatch[0]}`;
-  if (currentUrl) return currentUrl;
-  return null;
 }
 
 async function executeTool(
@@ -703,106 +669,39 @@ export class ToolLoop {
     }
   }
 
+  /** Build the ExecutorContext that bridges ToolLoop state into the extracted executor functions. */
+  private buildExecutorContext(): ExecutorContext {
+    const tokenCounters = { freshInput: 0, cachedInput: 0, output: 0 };
+    return {
+      client: this.client,
+      limits: this.limits,
+      runTraceMeta: this.runTraceMeta,
+      tokenCounters,
+      setCurrentPhase: (phase) => { this.currentPhase = phase; },
+      emitThinking: (thought) => this.emitThinking(thought),
+      runToolTask: (task) => this.runToolTask(task),
+      stopHeartbeat: () => this.stopHeartbeat(),
+      emitToolActivitySummary: (text) => this.emitToolActivitySummary(text),
+      emitToolLoopComplete: (tools, dur, fail) => this.emitToolLoopComplete(tools, dur, fail),
+    };
+  }
+
+  /** Sync token counters from an ExecutorContext back into the ToolLoop accumulators. */
+  private syncTokenCounters(ctx: ExecutorContext): void {
+    this.runFreshInputTokens += ctx.tokenCounters.freshInput;
+    this.runCachedInputTokens += ctx.tokenCounters.cachedInput;
+    this.runOutputTokens += ctx.tokenCounters.output;
+  }
+
   private async tryRegisteredExecutor(
     userMessage: string,
     enriched: ReturnType<typeof classifyEnriched>,
     totalStart: number,
   ): Promise<string | null> {
-    await llmExecutorRegistry.ensureLoaded();
-    const currentUrl = getActiveTabUrl() || undefined;
-    const matchInput = {
-      userMessage,
-      archetype: enriched.strategy.archetype,
-      toolClass: enriched.toolClass,
-      score: enriched.strategy.score,
-      currentUrl,
-      extractedUrl: enriched.strategy.extractedParams.url,
-    };
-
-    const spec = llmExecutorRegistry.match(matchInput);
-    if (!spec) return null;
-
-    const mode = llmExecutorRegistry.getMode();
-    if (mode === 'shadow') {
-      log.info(`[ExecutorRegistry] Shadow match ${spec.id} — not executing`);
-      return null;
-    }
-    if (mode !== 'live') return null;
-
-    if (this.runTraceMeta) this.runTraceMeta.executorId = spec.id;
-    log.info(`[ExecutorRegistry] Executing ${spec.id} (${spec.steps.length} steps)`);
-
-    const vars = llmExecutorRegistry.buildTemplateVars(matchInput);
-    const requiresTargetUrl = spec.steps.some((step) =>
-      JSON.stringify(step.inputTemplate).includes('{{target_url}}')
-    );
-    if (requiresTargetUrl && !vars.target_url) {
-      log.warn(`[ExecutorRegistry] ${spec.id} requires target_url but none was inferred`);
-      return null;
-    }
-    const requiresTargetPath = spec.steps.some((step) =>
-      JSON.stringify(step.inputTemplate).includes('{{target_path}}')
-    );
-    if (requiresTargetPath && !vars.target_path) {
-      log.warn(`[ExecutorRegistry] ${spec.id} requires target_path but none was inferred`);
-      return null;
-    }
-
-    const outputs: string[] = [];
-    let executedTools = 0;
-
-    for (const step of spec.steps) {
-      const resolvedInput = resolveExecutorTemplate(step.inputTemplate, vars);
-      this.currentPhase = 'tools-running';
-      this.emitThinking(`Running ${step.toolName}...`);
-      const result = await this.runToolTask({
-        toolCall: {
-          id: randomUUID(),
-          name: step.toolName,
-          input: resolvedInput,
-        },
-      });
-      executedTools += 1;
-      outputs.push(`${step.toolName}:\n${result.content}`);
-      if (/^Error:/i.test(result.content) || /No active page/i.test(result.content)) {
-        log.warn(`[ExecutorRegistry] ${spec.id} step failed (${step.toolName}); falling back to LLM loop`);
-        return null;
-      }
-    }
-
-    let finalText = outputs.join('\n\n').slice(0, 1800);
-    if (spec.postProcess.summarizeWithLlm) {
-      this.currentPhase = 'synthesizing';
-      this.emitThinking('Summarizing...');
-      try {
-        const completed = await this.client.complete(
-          [{
-            role: 'user',
-            content:
-              `User request:\n${userMessage}\n\n` +
-              `Executor results:\n${outputs.join('\n\n')}\n\n` +
-              'Write the final response to the user. Be concise, specific, and action-oriented.',
-          }],
-          {
-            model: this.client.getModel(),
-            maxTokens: Math.min(spec.postProcess.maxTokens || 900, this.limits.forceFinalMaxTokens),
-          }
-        );
-        finalText = (completed.text || '').trim() || finalText;
-        this.runFreshInputTokens += completed.usage?.inputTokens || 0;
-        this.runCachedInputTokens += (completed.usage?.cacheReadInputTokens || 0) + (completed.usage?.cacheCreationInputTokens || 0);
-        this.runOutputTokens += completed.usage?.outputTokens || 0;
-      } catch (err: any) {
-        log.warn(`[ExecutorRegistry] ${spec.id} synthesis failed: ${err?.message || err}`);
-      }
-    }
-
-    this.stopHeartbeat();
-    this.emitThinking('');
-    this.emitToolActivitySummary(finalText);
-    const totalMs = performance.now() - totalStart;
-    this.emitToolLoopComplete(executedTools, totalMs, 0);
-    return finalText;
+    const ctx = this.buildExecutorContext();
+    const result = await tryRegisteredExecutorImpl(ctx, userMessage, enriched, totalStart);
+    this.syncTokenCounters(ctx);
+    return result;
   }
 
   private async trySimpleBrowserExecutor(
@@ -810,89 +709,10 @@ export class ToolLoop {
     enriched: ReturnType<typeof classifyEnriched>,
     totalStart: number,
   ): Promise<string | null> {
-    if (!shouldUseSimpleBrowserExecutor(enriched, userMessage)) return null;
-    if (this.runTraceMeta) this.runTraceMeta.executorId = 'deterministic-simple-browser';
-
-    const currentUrl = getActiveTabUrl() || undefined;
-    const targetUrl = inferSimpleExecutorUrl(
-      userMessage,
-      enriched.strategy.extractedParams.url,
-      currentUrl,
-    );
-    if (!targetUrl && !currentUrl) return null;
-
-    log.info(`[DeterministicExecutor] simple-browser (archetype=${enriched.strategy.archetype}, score=${enriched.strategy.score.toFixed(2)}) target=${targetUrl || currentUrl || '-'}`);
-    const stepOutputs: string[] = [];
-    let executedTools = 0;
-
-    if (targetUrl) {
-      this.currentPhase = 'tools-running';
-      this.emitThinking('Opening page...');
-      const navResult = await this.runToolTask({
-        toolCall: {
-          id: randomUUID(),
-          name: 'browser_navigate',
-          input: { url: targetUrl },
-        },
-      });
-      executedTools += 1;
-      stepOutputs.push(`browser_navigate:\n${navResult.content}`);
-      if (/^Error:/i.test(navResult.content) || /No active page/i.test(navResult.content)) {
-        log.warn('[DeterministicExecutor] navigate failed; falling back to LLM loop');
-        return null;
-      }
-    }
-
-    this.currentPhase = 'tools-running';
-    this.emitThinking('Reading page...');
-    const readResult = await this.runToolTask({
-      toolCall: {
-        id: randomUUID(),
-        name: 'browser_read_page',
-        input: {},
-      },
-    });
-    executedTools += 1;
-    stepOutputs.push(`browser_read_page:\n${readResult.content}`);
-    if (/^Error:/i.test(readResult.content) || /No active page/i.test(readResult.content)) {
-      log.warn('[DeterministicExecutor] read failed; falling back to LLM loop');
-      return null;
-    }
-
-    this.currentPhase = 'synthesizing';
-    this.emitThinking('Summarizing...');
-    const synthesisPrompt =
-      `User request:\n${userMessage}\n\n` +
-      `Deterministic browser executor results:\n${stepOutputs.join('\n\n')}\n\n` +
-      'Write the final response to the user. Be concise and specific. If inbox/email status is visible, report it clearly.';
-
-    let finalText = '';
-    try {
-      const completed = await this.client.complete(
-        [{ role: 'user', content: synthesisPrompt }],
-        {
-          model: this.client.getModel(),
-          maxTokens: Math.min(1024, this.limits.forceFinalMaxTokens),
-        }
-      );
-      finalText = (completed.text || '').trim();
-      this.runFreshInputTokens += completed.usage?.inputTokens || 0;
-      this.runCachedInputTokens += (completed.usage?.cacheReadInputTokens || 0) + (completed.usage?.cacheCreationInputTokens || 0);
-      this.runOutputTokens += completed.usage?.outputTokens || 0;
-    } catch (err: any) {
-      log.warn(`[DeterministicExecutor] synthesis failed: ${err?.message || err}`);
-    }
-
-    if (!finalText) {
-      finalText = `Completed browser check.\n\n${readResult.content.slice(0, 1800)}`;
-    }
-
-    this.stopHeartbeat();
-    this.emitThinking('');
-    this.emitToolActivitySummary(finalText);
-    const totalMs = performance.now() - totalStart;
-    this.emitToolLoopComplete(executedTools, totalMs, 0);
-    return finalText;
+    const ctx = this.buildExecutorContext();
+    const result = await trySimpleBrowserExecutorImpl(ctx, userMessage, enriched, totalStart);
+    this.syncTokenCounters(ctx);
+    return result;
   }
 
   async run(
