@@ -1534,6 +1534,20 @@ button:disabled {
   max-width: 100%;
 }
 
+/* ===== Inline Source Citations ===== */
+.source-citation {
+  font-size: 11px;
+  color: var(--accent, #2dd4bf);
+  opacity: 0.7;
+  text-decoration: none;
+  transition: opacity 0.15s;
+}
+
+.source-citation:hover {
+  opacity: 1;
+  text-decoration: underline;
+}
+
 .file-link {
   display: inline-flex;
   align-items: baseline;

@@ -128,6 +128,16 @@ export function renderMarkdown(text: string, skipCache: boolean = false): string
     html = html.replace(placeholder, link);
   }
 
+  // Convert [Source: url] citations to clickable source links
+  html = html.replace(
+    /\[Source:\s*(https?:\/\/[^\]\s]+)\]/gi,
+    (_match: string, url: string) => {
+      let domain = '';
+      try { domain = new URL(url).hostname.replace('www.', ''); } catch { domain = url; }
+      return `<a href="${escapeHtml(url)}" class="source-citation" target="_blank" rel="noreferrer" title="${escapeHtml(url)}">[${escapeHtml(domain)}]</a>`;
+    }
+  );
+
   html = linkifyFilePaths(html);
 
   const result = sanitizeHtml(`<p>${html}</p>`);
