@@ -410,13 +410,21 @@ async function searchAngle(angle: ResearchAngle): Promise<GatheredEvidence> {
 // PHASE 3: PAGE READING (via browser_batch)
 // ============================================================================
 
+/** Smart truncation: keep first N chars and last M chars to capture both intro and conclusions. */
+function smartTruncate(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const headChars = Math.floor(maxChars * 0.7);  // 3500 of 5000
+  const tailChars = maxChars - headChars;          // 1500 of 5000
+  return text.slice(0, headChars) + '\n\n[... truncated ...]\n\n' + text.slice(-tailChars);
+}
+
 async function enrichWithPageContent(
   evidence: GatheredEvidence[],
   depth: string,
 ): Promise<void> {
   const urlsToRead: Array<{ url: string; angleId: string }> = [];
-  const maxPagesPerAngle = depth === 'deep' ? 2 : 1;
-  const maxTotalPages = depth === 'deep' ? 12 : 6;
+  const maxPagesPerAngle = depth === 'deep' ? 2 : 2;
+  const maxTotalPages = depth === 'deep' ? 12 : 10;
 
   for (const ev of evidence) {
     const validResults = ev.searchResults.filter((r) => r.url && r.url.startsWith('http'));
@@ -443,7 +451,8 @@ async function enrichWithPageContent(
       const { angleId } = urlsToRead[i];
       const ev = evidence.find((e) => e.angleId === angleId);
       if (ev) {
-        const pageText = resultSections[i].trim().slice(0, 3000);
+        const PAGE_CHAR_LIMIT = 5000;
+        const pageText = smartTruncate(resultSections[i].trim(), PAGE_CHAR_LIMIT);
         ev.pageContent = ev.pageContent
           ? ev.pageContent + '\n\n' + pageText
           : pageText;
