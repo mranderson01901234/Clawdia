@@ -17,6 +17,8 @@ import {
   CapabilityPlatformFlags,
   TaskEvidenceSummaryEvent,
   MCPServerHealthEvent,
+  ResearchSourcesEvent,
+  SearchSourcesEvent,
 } from '../shared/types';
 import {
   ApprovalRequest,
@@ -89,6 +91,13 @@ const api = {
 
   saveChatTabState: (state: { tabIds: string[]; activeId: string | null }) =>
     invokeChecked(IPC.CHAT_TABS_SET_STATE, state),
+  chatFeedback: (payload: {
+    conversationId?: string;
+    vote: 'up' | 'down';
+    assistantText: string;
+    provider?: LLMProvider;
+    model?: string;
+  }) => invokeChecked(IPC.CHAT_FEEDBACK, payload),
 
   // Chat event listeners
   onStreamText: (callback: (text: string) => void) => {
@@ -247,6 +256,18 @@ const api = {
     const handler = (_event: Electron.IpcRendererEvent, progress: any) => callback(progress);
     ipcRenderer.on(IPC_EVENTS.RESEARCH_PROGRESS, handler);
     return () => ipcRenderer.removeListener(IPC_EVENTS.RESEARCH_PROGRESS, handler);
+  },
+
+  onResearchSources: (callback: (payload: ResearchSourcesEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: ResearchSourcesEvent) => callback(payload);
+    ipcRenderer.on(IPC_EVENTS.RESEARCH_SOURCES, handler);
+    return () => ipcRenderer.removeListener(IPC_EVENTS.RESEARCH_SOURCES, handler);
+  },
+
+  onSearchSources: (callback: (payload: SearchSourcesEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: SearchSourcesEvent) => callback(payload);
+    ipcRenderer.on(IPC_EVENTS.SEARCH_SOURCES, handler);
+    return () => ipcRenderer.removeListener(IPC_EVENTS.SEARCH_SOURCES, handler);
   },
 
   onDocProgress: (callback: (payload: DocProgressEvent) => void) => {
@@ -461,6 +482,32 @@ const api = {
   actionGetPlan: (planId: string) => invokeChecked(IPC.ACTION_GET_PLAN, { planId }),
 
   actionGetItems: (planId: string) => invokeChecked(IPC.ACTION_GET_ITEMS, { planId }),
+
+  // -------------------------------------------------------------------------
+  // LLM Executors
+  // -------------------------------------------------------------------------
+  executorsGetOverview: () => invokeChecked(IPC.EXECUTORS_GET_OVERVIEW),
+
+  executorsSetMode: (mode: 'off' | 'shadow' | 'live') => invokeChecked(IPC.EXECUTORS_SET_MODE, { mode }),
+
+  executorsUpsertSpec: (spec: {
+    id?: string;
+    name: string;
+    enabled: boolean;
+    priority: number;
+    matcher: Record<string, unknown>;
+    steps: Array<{ toolName: string; inputTemplate: Record<string, unknown> }>;
+    postProcess?: { summarizeWithLlm?: boolean; maxTokens?: number };
+  }) => invokeChecked(IPC.EXECUTORS_UPSERT_SPEC, spec),
+
+  executorsSetSpecEnabled: (id: string, enabled: boolean) =>
+    invokeChecked(IPC.EXECUTORS_SET_SPEC_ENABLED, { id, enabled }),
+
+  executorsDeleteSpec: (id: string) =>
+    invokeChecked(IPC.EXECUTORS_DELETE_SPEC, { id }),
+
+  executorsBuildNow: (payload?: { force?: boolean; keys?: string[] }) =>
+    invokeChecked(IPC.EXECUTORS_BUILD_NOW, payload || {}),
 
   // -------------------------------------------------------------------------
   // Dashboard

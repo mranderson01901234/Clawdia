@@ -14,6 +14,7 @@ export const IPC = {
   CHAT_GET_TITLE: 'chat:get-title',
   CHAT_TABS_GET_STATE: 'chat:tabs:get-state',
   CHAT_TABS_SET_STATE: 'chat:tabs:set-state',
+  CHAT_FEEDBACK: 'chat:feedback',
 
   // Browser (manual user control)
   BROWSER_NAVIGATE: 'browser:navigate',
@@ -136,6 +137,14 @@ export const IPC = {
   ACTION_GET_PLAN: 'action:get-plan',
   ACTION_GET_ITEMS: 'action:get-items',
 
+  // LLM Executors
+  EXECUTORS_GET_OVERVIEW: 'executors:get-overview',
+  EXECUTORS_SET_MODE: 'executors:set-mode',
+  EXECUTORS_UPSERT_SPEC: 'executors:upsert-spec',
+  EXECUTORS_SET_SPEC_ENABLED: 'executors:set-spec-enabled',
+  EXECUTORS_DELETE_SPEC: 'executors:delete-spec',
+  EXECUTORS_BUILD_NOW: 'executors:build-now',
+
   // Autonomy Approval
   APPROVAL_RESPONSE: 'autonomy:approval-response',
   AUTONOMY_GET_ALWAYS_APPROVALS: 'autonomy:get-always-approvals',
@@ -193,6 +202,8 @@ export const IPC_EVENTS = {
   BROWSER_TABS_UPDATED: 'browser:tabs-updated',
 
   RESEARCH_PROGRESS: 'research:progress',
+  RESEARCH_SOURCES: 'research:sources',
+  SEARCH_SOURCES: 'search:sources',
 
   // Documents
   DOC_PROGRESS: 'doc:progress',

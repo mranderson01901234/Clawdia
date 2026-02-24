@@ -17,6 +17,7 @@ import {
   ToolTimingEvent,
   TaskEvidenceSummaryEvent,
 } from '../../shared/types';
+import type { SourceReference, SearchSourcesEvent } from '../../shared/types';
 import { IPC, IPC_EVENTS } from '../../shared/ipc-channels';
 import { getStaticPrompt, getDynamicPrompt, buildStrategyHintBlock } from './system-prompt';
 import { getModelLabel, getModelConfig, getModelLimits, getModelProvider, type ModelLimits } from '../../shared/models';
@@ -411,6 +412,7 @@ export class ToolLoop {
   private runFreshInputTokens = 0;
   private runCachedInputTokens = 0;
   private runOutputTokens = 0;
+  private searchSources: SourceReference[] = [];
 
   // ---- Heartbeat: keeps thinking indicator alive during long runs ----
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -602,6 +604,7 @@ export class ToolLoop {
     this.runStartedAt = performance.now();
     this.documentProgressEnabled = looksLikeDocumentRequest(userMessage);
     this.activityLog = [];
+    this.searchSources = [];
     this.hasStreamedText = false;
     this.failureTracker.clear();
     this.runTraceMeta = null;
@@ -1747,6 +1750,19 @@ export class ToolLoop {
         }
       }
 
+      // Extract source URLs from browser_search results for search transparency
+      if (toolCall.name === 'browser_search' && resultContent) {
+        const titleUrlPattern = /^\d+\.\s+(.+?)\n\s+(https?:\/\/\S+)/gm;
+        let match;
+        while ((match = titleUrlPattern.exec(resultContent)) !== null) {
+          const title = match[1].trim();
+          const url = match[2].trim();
+          let domain = '';
+          try { domain = new URL(url).hostname.replace('www.', ''); } catch {}
+          this.searchSources.push({ url, title, domain });
+        }
+      }
+
       // Detect image results (e.g. browser_screenshot) and build multi-part
       // tool_result content with image + text blocks for the Anthropic API.
       const imageContent = parseImageResult(resultContent);
@@ -2716,6 +2732,13 @@ export class ToolLoop {
     if (this.emitter.isDestroyed()) return;
     this.emitter.send(IPC_EVENTS.TOOL_LOOP_COMPLETE, { totalTools, totalDuration, failures });
     this.emitTaskEvidenceSummary(totalTools, totalDuration, failures);
+
+    // Emit accumulated search sources for search transparency
+    if (this.searchSources.length > 0 && !this.emitter.isDestroyed()) {
+      try {
+        this.emitter.send(IPC_EVENTS.SEARCH_SOURCES, { sources: this.searchSources } as SearchSourcesEvent);
+      } catch {}
+    }
   }
 
   private buildTaskEvidenceSummary(totalTools: number, totalDuration: number, failures: number): TaskEvidenceSummaryEvent {

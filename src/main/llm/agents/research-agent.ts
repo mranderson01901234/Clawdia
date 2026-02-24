@@ -23,6 +23,7 @@ import { DEFAULT_PROVIDER, resolveModelId, getModelTier, type LLMProvider, type 
 import { search, type ConsensusResult } from '../../search/backends';
 import { executeTool as executeBrowserTool } from '../../browser/tools';
 import { Message } from '../../../shared/types';
+import type { SourceReference, ToolTrailEntry } from '../../../shared/types';
 import { IPC_EVENTS } from '../../../shared/ipc-channels';
 import { randomUUID } from 'crypto';
 import { createLogger } from '../../logger';
@@ -308,6 +309,57 @@ export async function executeDeepResearch(
       anglesComplete: angles.length,
       elapsedMs: totalMs,
     });
+
+    // Build source metadata from actual tool data
+    const sources: SourceReference[] = [];
+    const seenUrls = new Set<string>();
+    for (const ev of evidence) {
+      for (const r of ev.searchResults) {
+        if (!r.url || seenUrls.has(r.url)) continue;
+        seenUrls.add(r.url);
+        let domain = '';
+        try { domain = new URL(r.url).hostname.replace('www.', ''); } catch {}
+        sources.push({
+          url: r.url,
+          title: r.title,
+          domain,
+          date: r.date,
+          angleId: ev.angleId,
+          snippetPreview: r.snippet?.slice(0, 100),
+        });
+      }
+    }
+
+    // Build tool trail from research phases
+    const maxPagesPerAngle = 2; // matches enrichWithPageContent limit
+    const toolTrail: ToolTrailEntry[] = [
+      { toolName: 'deep_research', label: `Planned ${angles.length} research angles`, durationMs: undefined },
+      ...angles.map(a => ({
+        toolName: 'browser_search',
+        label: `Searched: ${a.searchQuery}`,
+        durationMs: undefined,
+      })),
+      ...evidence
+        .filter(e => e.pageContent)
+        .flatMap(e => e.searchResults
+          .filter(r => r.url)
+          .slice(0, maxPagesPerAngle)
+          .map(r => ({
+            toolName: 'browser_batch',
+            label: `Read: ${r.title}`,
+            url: r.url,
+            durationMs: undefined,
+          }))
+        ),
+      { toolName: 'deep_research', label: 'Synthesized findings', durationMs: undefined },
+    ];
+
+    // Emit structured source data via IPC (separate from tool result string)
+    if (emitter && !emitter.isDestroyed()) {
+      try {
+        emitter.send(IPC_EVENTS.RESEARCH_SOURCES, { sources, toolTrail });
+      } catch {}
+    }
 
     // Return formatted result for the main LLM to use
     const stats = `\n\n---\n_Research stats: ${angles.length} angles, ${evidence.filter(e => e.searchResults.length > 0).length} with results, ${evidence.filter(e => e.pageContent).length} pages read, ${(totalMs / 1000).toFixed(1)}s total, planner: ${plannerModelId}, synthesizer: ${synthesizerModelId}_`;

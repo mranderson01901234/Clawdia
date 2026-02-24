@@ -223,6 +223,7 @@ export interface ToolActivityEntry {
   id: string;
   name: string;
   input: Record<string, unknown>;
+  executorId?: string;
   status: 'running' | 'success' | 'error' | 'warning' | 'skipped';
   startedAt: number;
   completedAt?: number;
@@ -583,4 +584,33 @@ export interface ResearchProgress {
   activeSourceId?: string;
   activeSourceUrl?: string;
   gateStatus?: { ok: boolean; reasons: string[]; eligibleCount: number; hostCount: number; hasPrimary: boolean };
+}
+
+// ---------------------------------------------------------------------------
+// Source metadata for search transparency
+// ---------------------------------------------------------------------------
+
+export interface SourceReference {
+  url: string;
+  title: string;
+  domain: string;
+  date?: string;
+  angleId?: string;
+  snippetPreview?: string;
+}
+
+export interface ToolTrailEntry {
+  toolName: string;
+  label: string;        // human-readable: "Searched: best LLM coding 2026"
+  url?: string;         // page URL if applicable
+  durationMs?: number;
+}
+
+export interface ResearchSourcesEvent {
+  sources: SourceReference[];
+  toolTrail: ToolTrailEntry[];
+}
+
+export interface SearchSourcesEvent {
+  sources: SourceReference[];
 }
