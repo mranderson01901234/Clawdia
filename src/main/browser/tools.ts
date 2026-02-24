@@ -1,5 +1,4 @@
 import { Page } from 'playwright';
-import { createHash } from 'crypto';
 import { AnthropicClient, type LLMClient } from '../llm/client';
 import { GeminiClient } from '../llm/gemini-client';
 import {
@@ -43,6 +42,19 @@ import { detectAccountOnPage } from '../accounts/detector';
 import { findAccount, addAccount, touchAccount } from '../accounts/account-store';
 import { siteKnowledge } from '../learning';
 import { resolveAuthenticatedUrl } from '../tasks/service-urls';
+import {
+  MAX_EXTRACT_CHARS,
+  ROI_ESCALATION_MIN_TEXT,
+  type DomainVisionPolicy,
+  type VisionCacheEntry,
+  visionResultCache,
+  clampNumber,
+  hashToken,
+  getDomainFromUrl,
+  getDomainVisionPolicy,
+  updateDomainVisionPolicy,
+  evictExpiredVisionCache,
+} from './vision';
 
 const toolsLog = createLogger('browser-tools');
 
@@ -439,123 +451,9 @@ function getActiveOrCreatePage(): Page | null {
 
 const MAX_BATCH_URLS = 10;
 const MAX_BATCH_CONCURRENCY = 5;
-const MAX_EXTRACT_CHARS = 16_000; // ~4000 tokens heuristic
-const VISION_RESULT_CACHE_TTL_MS = 8 * 60_000;
-const VISION_RESULT_CACHE_MAX_ENTRIES = 220;
-const ROI_ESCALATION_MIN_TEXT = 260;
-const DOMAIN_VISION_POLICY_KEY = 'browserVisionPolicyV1';
-
-interface DomainVisionPolicy {
-  domStrongMinChars: number;
-  domStructuredMinChars: number;
-  remoteDomMinChars: number;
-  roiSuccesses: number;
-  roiFailures: number;
-  preferFullPageUntil: number;
-  updatedAt: number;
-}
-
-interface VisionCacheEntry {
-  fingerprint: string;
-  extractedText: string;
-  createdAt: number;
-  mode: 'roi' | 'full';
-}
-
-const DEFAULT_DOMAIN_VISION_POLICY: DomainVisionPolicy = {
-  domStrongMinChars: 1400,
-  domStructuredMinChars: 900,
-  remoteDomMinChars: 1200,
-  roiSuccesses: 0,
-  roiFailures: 0,
-  preferFullPageUntil: 0,
-  updatedAt: 0,
-};
-
-const visionResultCache = new Map<string, VisionCacheEntry>();
-let domainVisionPolicyCache: Record<string, DomainVisionPolicy> | null = null;
-
-function clampNumber(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
-
-function hashToken(value: string): string {
-  return createHash('sha1').update(value).digest('hex').slice(0, 16);
-}
-
-function normalizeDomain(value: string): string {
-  return value.trim().toLowerCase();
-}
-
-function getDomainFromUrl(url: string | null): string {
-  if (!url) return 'local';
-  try {
-    return normalizeDomain(new URL(withProtocol(url)).hostname || 'local');
-  } catch {
-    return 'local';
-  }
-}
-
-function loadDomainVisionPolicyCache(): Record<string, DomainVisionPolicy> {
-  if (domainVisionPolicyCache) return domainVisionPolicyCache;
-  const raw = store.get(DOMAIN_VISION_POLICY_KEY);
-  if (raw && typeof raw === 'object') {
-    domainVisionPolicyCache = raw as Record<string, DomainVisionPolicy>;
-  } else {
-    domainVisionPolicyCache = {};
-  }
-  return domainVisionPolicyCache;
-}
-
-function saveDomainVisionPolicyCache(): void {
-  if (!domainVisionPolicyCache) return;
-  store.set(DOMAIN_VISION_POLICY_KEY, domainVisionPolicyCache);
-}
-
-function getDomainVisionPolicy(url: string | null): DomainVisionPolicy {
-  const domain = getDomainFromUrl(url);
-  const map = loadDomainVisionPolicyCache();
-  const policy = map[domain];
-  if (!policy) {
-    return { ...DEFAULT_DOMAIN_VISION_POLICY };
-  }
-  return {
-    ...DEFAULT_DOMAIN_VISION_POLICY,
-    ...policy,
-  };
-}
-
-function updateDomainVisionPolicy(url: string | null, updater: (policy: DomainVisionPolicy) => DomainVisionPolicy): DomainVisionPolicy {
-  const domain = getDomainFromUrl(url);
-  const map = loadDomainVisionPolicyCache();
-  const current = getDomainVisionPolicy(url);
-  const next = updater(current);
-  map[domain] = {
-    ...DEFAULT_DOMAIN_VISION_POLICY,
-    ...next,
-    updatedAt: Date.now(),
-  };
-  saveDomainVisionPolicyCache();
-  return map[domain];
-}
-
 function makeVisionCacheKey(url: string | null, mode: 'roi' | 'full'): string {
   const normalizedUrl = url ? withProtocol(url) : 'active-page';
   return `${mode}:${normalizedUrl}`;
-}
-
-function evictExpiredVisionCache(): void {
-  const now = Date.now();
-  for (const [key, entry] of visionResultCache.entries()) {
-    if (now - entry.createdAt > VISION_RESULT_CACHE_TTL_MS) {
-      visionResultCache.delete(key);
-    }
-  }
-  while (visionResultCache.size > VISION_RESULT_CACHE_MAX_ENTRIES) {
-    const oldest = visionResultCache.keys().next().value;
-    if (!oldest) break;
-    visionResultCache.delete(oldest);
-  }
 }
 
 function readVisionCache(url: string | null, mode: 'roi' | 'full', fingerprint: string): VisionCacheEntry | null {
@@ -828,7 +726,7 @@ async function detectRoiRegions(page: Page): Promise<RoiRegion[]> {
 
 async function captureVisionInputs(page: Page, fullPage: boolean): Promise<VisionImageInput[]> {
   if (fullPage) {
-    const full = await page.screenshot({ type: 'jpeg', quality: 55, fullPage: true });
+    const full = await page.screenshot({ type: 'jpeg', quality: 55, fullPage: true, scale: 'css' });
     return [{ label: 'full-page', base64: full.toString('base64'), mediaType: 'image/jpeg' }];
   }
 
@@ -840,6 +738,7 @@ async function captureVisionInputs(page: Page, fullPage: boolean): Promise<Visio
       const buffer = await page.screenshot({
         type: 'jpeg',
         quality: 55,
+        scale: 'css',
         clip: {
           x: region.x,
           y: region.y,
@@ -858,7 +757,7 @@ async function captureVisionInputs(page: Page, fullPage: boolean): Promise<Visio
   }
 
   if (images.length === 0) {
-    const fallback = await page.screenshot({ type: 'jpeg', quality: 55, fullPage: false });
+    const fallback = await page.screenshot({ type: 'jpeg', quality: 55, fullPage: false, scale: 'css' });
     images.push({ label: 'viewport-fallback', base64: fallback.toString('base64'), mediaType: 'image/jpeg' });
   }
 
@@ -1862,6 +1761,88 @@ async function focusTwitterComposer(page: Page): Promise<boolean> {
   ]);
 }
 
+type ActionMapElement = {
+  role?: string;
+  name?: string;
+  text?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  in_viewport?: boolean;
+  disabled?: boolean;
+};
+
+function normalizeClickText(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function isAmbiguousClickRef(ref: string): boolean {
+  const v = normalizeClickText(ref);
+  if (!v) return true;
+  if (v.length <= 14) return true;
+  if (v.split(' ').length <= 3) return true;
+  return /\b(first|last|next|previous|open|delete|remove|email|message|item|button|icon|menu|that|this|here|more)\b/i.test(v);
+}
+
+function scoreActionMapCandidate(el: ActionMapElement, ref: string): number {
+  const target = normalizeClickText(ref);
+  if (!target) return 0;
+  const hay = normalizeClickText([el.name || '', el.text || ''].join(' '));
+  if (!hay) return 0;
+  let score = 0;
+  if (hay === target) score += 100;
+  if (hay.includes(target)) score += 70;
+  const targetTokens = target.split(' ').filter(Boolean);
+  const hayTokens = new Set(hay.split(' ').filter(Boolean));
+  const overlap = targetTokens.filter((t) => hayTokens.has(t)).length;
+  score += overlap * 12;
+  if (el.in_viewport) score += 10;
+  if (el.disabled) score -= 80;
+  if ((el.role || '').toLowerCase().includes('button')) score += 6;
+  if ((el.role || '').toLowerCase().includes('link')) score += 4;
+  return score;
+}
+
+async function clickFromActionMap(page: Page, ref: string, maxItems: number = 120): Promise<{
+  clicked: boolean;
+  label?: string;
+  coordinates?: string;
+  reason?: string;
+}> {
+  try {
+    const mapRaw = await toolActionMap(maxItems);
+    const parsed = JSON.parse(mapRaw) as { elements?: ActionMapElement[] };
+    const elements = Array.isArray(parsed?.elements) ? parsed.elements : [];
+    if (elements.length === 0) {
+      return { clicked: false, reason: 'action-map-empty' };
+    }
+    const scored = elements
+      .map((el) => ({ el, score: scoreActionMapCandidate(el, ref) }))
+      .filter((row) => row.score > 0)
+      .sort((a, b) => b.score - a.score);
+    const best = scored[0]?.el;
+    if (!best) return { clicked: false, reason: 'action-map-no-match' };
+    if (
+      typeof best.x !== 'number' || typeof best.y !== 'number' ||
+      typeof best.width !== 'number' || typeof best.height !== 'number'
+    ) {
+      return { clicked: false, reason: 'action-map-invalid-box' };
+    }
+    const cx = Math.round(best.x + Math.max(1, best.width) / 2);
+    const cy = Math.round(best.y + Math.max(1, best.height) / 2);
+    await page.mouse.click(cx, cy);
+    const label = best.name || best.text || ref;
+    return {
+      clicked: true,
+      label: `action_map "${label}" @ (${cx}, ${cy})`,
+      coordinates: `${cx},${cy}`,
+    };
+  } catch {
+    return { clicked: false, reason: 'action-map-error' };
+  }
+}
+
 async function toolClick(ref: string, x?: unknown, y?: unknown, selector?: unknown): Promise<string> {
   const page = getActiveOrCreatePage();
   if (!page) return toolClickInBrowserView(ref, x, y, selector);
@@ -1928,6 +1909,20 @@ async function toolClick(ref: string, x?: unknown, y?: unknown, selector?: unkno
 
   // Strategy 3: Text/accessible name click (original behavior)
   if (!clicked && ref.trim()) {
+    // On ambiguous refs, map actionable elements first and click by center-point
+    // before trying text-only matching.
+    if (!selector && typeof x !== 'number' && typeof y !== 'number' && isAmbiguousClickRef(ref)) {
+      const mapped = await clickFromActionMap(page, ref);
+      if (mapped.clicked) {
+        clicked = true;
+        clickLabel = mapped.label || `"${ref}"`;
+        usedMethod = 'action_map';
+        usedCoordinates = mapped.coordinates;
+      }
+    }
+  }
+
+  if (!clicked && ref.trim()) {
     clicked = await tryClickRef(page, ref);
     if (!clicked && isTwitterUrl(page.url())) {
       clicked = await tryTwitterClickFallback(page, ref);
@@ -1940,6 +1935,16 @@ async function toolClick(ref: string, x?: unknown, y?: unknown, selector?: unkno
 
   if (!clicked) {
     if (ref.trim()) {
+      // Automatic fallback chain: action_map -> screenshot -> coordinate click
+      // This improves reliability on dense/icon-heavy UIs.
+      if (!selector && typeof x !== 'number' && typeof y !== 'number') {
+        const mappedRetry = await clickFromActionMap(page, ref, 160);
+        if (mappedRetry.clicked) {
+          await page.waitForLoadState('domcontentloaded', { timeout: 800 }).catch(() => null);
+          const title = await page.title().catch(() => '');
+          return `Clicked ${mappedRetry.label}. → ${title} (${page.url()})`;
+        }
+      }
       // Auto-screenshot to save a round trip — LLM can click by coordinates directly
       try {
         const screenshot = await toolScreenshot();
@@ -2184,7 +2189,7 @@ async function toolTab(action: string, tabId?: string, url?: string): Promise<st
 async function toolScreenshot(): Promise<string> {
   const page = getActiveOrCreatePage();
   if (page) {
-    const buffer = await page.screenshot({ fullPage: false, type: 'jpeg', quality: 60 });
+    const buffer = await page.screenshot({ fullPage: false, type: 'jpeg', quality: 50, scale: 'css' });
     const base64 = buffer.toString('base64');
     const url = page.url() || 'about:blank';
     const title = await page.title().catch(() => '');
