@@ -5,7 +5,7 @@ import { app, BrowserWindow, Menu, nativeImage, nativeTheme, Notification, Tray 
 import { execSync } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
-import { IPC, IPC_EVENTS } from '../shared/ipc-channels';
+import { IPC_EVENTS } from '../shared/ipc-channels';
 import {
   ToolLoopEmitter,
 } from '../shared/types';
@@ -19,14 +19,14 @@ import { initHeadlessRunner } from './tasks/headless-runner';
 import { shutdown as shutdownTaskBrowser } from './tasks/task-browser';
 import { TaskScheduler, setSchedulerInstance } from './tasks/scheduler';
 import { getTaskDashboardItems } from './tasks/task-dashboard';
-import { getTask, listTasks, cleanupZombieRuns } from './tasks/task-store';
+import { cleanupZombieRuns } from './tasks/task-store';
 import { detectFastPathTools } from './llm/tool-bootstrap';
 import { initializeCapabilityRegistry } from './capabilities/registry';
 import { getCapabilityPlatformFlags } from './capabilities/feature-flags';
 import { createCapabilityPlatformServices } from './capabilities/services';
 import { detectContainerRuntime } from './capabilities/container-executor';
 import { setAmbientSummary } from './llm/system-prompt';
-import { store, runMigrations, type AmbientSettings, type ClawdiaStoreSchema } from './store';
+import { store, runMigrations } from './store';
 import { DEFAULT_MODEL, DEFAULT_PROVIDER, getModelsForProvider, getModelProvider, type LLMProvider } from '../shared/models';
 import { usageTracker } from './usage-tracker';
 import { createLogger } from './logger';
@@ -58,8 +58,6 @@ import { validateProviderApiKey } from './validation/key-validator';
 import { warmConnections, warmAnthropicMessagesConnection, warmGeminiConnection } from './validation/warmup';
 
 const log = createLogger('main');
-// TEST FIX: Verifying cascade restart issue is resolved - 2026-02-07 TESTING NOW
-
 
 // Pick a free CDP port before Electron starts.
 // Must be synchronous because appendSwitch must run at module load time.
@@ -110,7 +108,6 @@ log.info(`CDP debug port: ${REMOTE_DEBUGGING_PORT}`);
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let trayFirstMinimize = true; // Show notification only on first minimize-to-tray
-let savedWindowBounds: Electron.Rectangle | null = null; // Restore size after hide on Linux
 let conversationManager: ConversationManager;
 let activeToolLoop: ToolLoop | null = null;
 let dashboardExecutor: DashboardExecutor | null = null;
@@ -762,7 +759,6 @@ function createWindow(): void {
     if (!(app as any).isQuitting) {
       event.preventDefault();
       if (mainWindow) {
-        savedWindowBounds = mainWindow.getBounds();
         mainWindow.hide();
       }
       log.info('[Tray] Window hidden to tray');
