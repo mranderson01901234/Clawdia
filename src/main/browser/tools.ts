@@ -1,11 +1,8 @@
 import { Page } from 'playwright';
-import { AnthropicClient, type LLMClient } from '../llm/client';
-import { GeminiClient } from '../llm/gemini-client';
 import {
   createTab,
   switchTab,
   closeTab,
-  getActivePage,
   getActiveTabId,
   listTabs,
   executeInBrowserView,
@@ -24,8 +21,6 @@ import {
   searchImages,
 } from '../search/backends';
 import type { ConsensusResult } from '../search/backends';
-import { store } from '../store';
-import { DEFAULT_MODEL, DEFAULT_PROVIDER, type LLMProvider } from '../../shared/models';
 import { getPlaywrightPool, PageOperation, PageResult } from './pool';
 import { createLogger, perfLog } from '../logger';
 import { compressPageContent } from '../content/compressor';
@@ -38,12 +33,12 @@ import {
   isCacheAvailable,
   CACHE_MAX_AGE,
 } from '../cache/search-cache';
+import { store } from '../store';
 import { detectAccountOnPage } from '../accounts/detector';
 import { findAccount, addAccount, touchAccount } from '../accounts/account-store';
 import { siteKnowledge } from '../learning';
 import { resolveAuthenticatedUrl } from '../tasks/service-urls';
 import {
-  MAX_EXTRACT_CHARS,
   ROI_ESCALATION_MIN_TEXT,
   type VisionImageInput,
   clampNumber,
@@ -63,6 +58,19 @@ import {
   llmExtract as _llmExtractRaw,
   llmExtractFromText as _llmExtractFromTextRaw,
 } from './vision';
+import {
+  withProtocol,
+  clampText,
+  parseJsonObject,
+  getActiveOrCreatePage,
+  getOverridePage,
+  setOverridePage,
+  getSharedClient,
+  getTabUrlById,
+  domExtractJs,
+  getBrowserViewSnapshot,
+  getBrowserViewMeta,
+} from './helpers';
 
 const toolsLog = createLogger('browser-tools');
 
@@ -427,102 +435,12 @@ export const BROWSER_TOOL_DEFINITIONS: BrowserToolDefinition[] = [
   },
 ];
 
-function withProtocol(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed) return 'about:blank';
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('about:') ||
-    trimmed.startsWith('file://')
-  ) {
-    return trimmed;
-  }
-  return `https://${trimmed}`;
-}
-
-/**
- * Module-level override page for headless/isolated tool execution.
- * When set, all browser tools use this page instead of the interactive BrowserView page.
- * Set via executeTool(name, input, overridePage) and cleared after execution.
- */
-let _overridePage: Page | null = null;
-
-/**
- * Returns the current page for tool execution.
- * If an override page is set (headless/isolated context), returns that.
- * Otherwise falls back to the interactive BrowserView page.
- */
-function getActiveOrCreatePage(): Page | null {
-  return _overridePage ?? getActivePage();
-}
-
 const MAX_BATCH_URLS = 10;
 const MAX_BATCH_CONCURRENCY = 5;
-function getSelectedModel(): string {
-  return (store.get('selectedModel') as string) || DEFAULT_MODEL;
-}
-
-function getSelectedProvider(): LLMProvider {
-  return (store.get('selectedProvider') as LLMProvider | undefined) || DEFAULT_PROVIDER;
-}
-
-function getAnthropicApiKey(): string {
-  return ((store.get('anthropicApiKey') as string) || '').trim();
-}
-
-function getGeminiApiKey(): string {
-  return ((store.get('geminiApiKey') as string) || '').trim();
-}
-
-function clampText(text: string, maxChars = MAX_EXTRACT_CHARS): string {
-  return text.length <= maxChars ? text : text.slice(0, maxChars);
-}
-
-function parseJsonObject(text: string): Record<string, unknown> | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-
-  const fenced = trimmed.match(/```json\s*([\s\S]*?)\s*```/i);
-  if (fenced?.[1]) {
-    try {
-      const parsed = JSON.parse(fenced[1]);
-      return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
-    } catch {
-      // Continue.
-    }
-  }
-
-  try {
-    const parsed = JSON.parse(trimmed);
-    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
-  } catch {
-    // Continue.
-  }
-
-  const objectMatch = trimmed.match(/\{[\s\S]*\}/);
-  if (!objectMatch) return null;
-  try {
-    const parsed = JSON.parse(objectMatch[0]);
-    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
-
-function getSharedClient(): LLMClient | null {
-  const provider = getSelectedProvider();
-  const apiKey = provider === 'gemini' ? getGeminiApiKey() : getAnthropicApiKey();
-  if (!apiKey) return null;
-  const model = getSelectedModel();
-  return provider === 'gemini'
-    ? new GeminiClient(apiKey, model)
-    : new AnthropicClient(apiKey, model);
-}
 
 /** Thin wrapper: delegates to vision/pipeline with local helpers bound. */
 async function llmExtract(pageData: Record<string, unknown>, schema: Record<string, string>): Promise<Record<string, unknown>> {
-  return _llmExtractRaw(pageData, schema, getSharedClient, clampText, parseJsonObject);
+  return _llmExtractRaw(pageData, schema, getSharedClient);
 }
 
 /** Thin wrapper: delegates to vision/pipeline with local helpers bound. */
@@ -531,70 +449,7 @@ async function llmExtractFromText(
   schema: Record<string, string>,
   extraInstructions?: string,
 ): Promise<Record<string, unknown>> {
-  return _llmExtractFromTextRaw(sourceText, schema, getSharedClient, clampText, parseJsonObject, extraInstructions);
-}
-
-function getTabUrlById(tabId: string): string | null {
-  const tab = listTabs().find((t) => t.id === tabId);
-  return tab?.url || null;
-}
-
-function domExtractJs(maxLen = 8_000): string {
-  return `(() => {
-    const main = document.querySelector('main, article, [role="main"]') || document.body;
-    const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 50).map((a) => ({
-      text: (a.textContent || '').trim(),
-      href: a.href
-    }));
-    return {
-      title: document.title || '',
-      url: location.href,
-      content: (main.textContent || '').trim().substring(0, ${maxLen}),
-      headings: Array.from(document.querySelectorAll('h1,h2,h3')).map((h) => (h.textContent || '').trim()).filter(Boolean),
-      links,
-    };
-  })()`;
-}
-
-async function getBrowserViewSnapshot(maxLen = 30_000): Promise<string | null> {
-  const pageData = await executeInBrowserView<Record<string, unknown>>(domExtractJs(maxLen));
-  if (!pageData) return null;
-
-  const title = typeof pageData.title === 'string' ? pageData.title : '';
-  const url = typeof pageData.url === 'string' && pageData.url ? pageData.url : 'about:blank';
-  const rawContent = typeof pageData.content === 'string' ? pageData.content : '';
-  const content = compressPageContent(rawContent, { maxChars: 6_000 }).text;
-
-  if (!title && !content) return null;
-
-  if (url && url !== 'about:blank') {
-    try {
-      storePage(url, title, content, {
-        contentType: 'article',
-        compressedLength: content.length,
-      });
-    } catch {
-      // Cache storage is best-effort.
-    }
-  }
-
-  return `${title} (${url})\n\n${content}`;
-}
-
-async function getBrowserViewMeta(): Promise<{ title: string; url: string; width: number; height: number } | null> {
-  const meta = await executeInBrowserView<Record<string, unknown>>(`(() => ({
-    title: document.title || '',
-    url: location.href || 'about:blank',
-    width: window.innerWidth || 0,
-    height: window.innerHeight || 0
-  }))()`);
-  if (!meta) return null;
-  return {
-    title: typeof meta.title === 'string' ? meta.title : '',
-    url: typeof meta.url === 'string' ? meta.url : 'about:blank',
-    width: Number(meta.width) || 0,
-    height: Number(meta.height) || 0,
-  };
+  return _llmExtractFromTextRaw(sourceText, schema, getSharedClient, extraInstructions);
 }
 
 async function toolClickInBrowserView(ref: string, x?: unknown, y?: unknown, selector?: unknown): Promise<string> {
@@ -1101,7 +956,7 @@ function diagnoseNavError(error: string | undefined, url: string): string {
 
 export async function executeTool(name: string, input: any, overridePage?: Page | null): Promise<string> {
   // Set module-level override so getActiveOrCreatePage() returns the isolated page
-  _overridePage = overridePage ?? null;
+  setOverridePage(overridePage ?? null);
   const t0 = performance.now();
   let result: string;
   try {
@@ -1155,7 +1010,7 @@ export async function executeTool(name: string, input: any, overridePage?: Page 
     }
   } finally {
     // Always clear the override after execution to prevent leaking into interactive calls
-    _overridePage = null;
+    setOverridePage(null);
   }
   const ms = performance.now() - t0;
   perfLog('browser-tool', name, ms, { chars: result.length });
@@ -1169,9 +1024,9 @@ export function registerPlaywrightSearchFallback(): void {
     const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
 
     // Use isolated page directly if available; otherwise navigate via BrowserView.
-    const page = _overridePage ?? getActiveOrCreatePage();
-    if (_overridePage) {
-      await _overridePage.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    const page = getOverridePage() ?? getActiveOrCreatePage();
+    if (getOverridePage()) {
+      await getOverridePage()!.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
     } else {
       await managerNavigate(searchUrl);
       await waitForLoad(3000);
@@ -1207,7 +1062,7 @@ async function toolSearch(query: string): Promise<string> {
 
   // Fire-and-forget visual sync — show SERP in browser panel without blocking.
   // Skip for isolated contexts (headless tasks) — they don't own the BrowserView.
-  if (!_overridePage) {
+  if (!getOverridePage()) {
     const serpUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
     void managerNavigate(serpUrl).catch(() => {});
   }
@@ -1269,7 +1124,7 @@ async function toolNavigate(url: string): Promise<string> {
   let targetUrl = withProtocol(url);
 
   // Isolated context path: navigate the isolated page directly, skip BrowserView
-  if (_overridePage) {
+  if (getOverridePage()) {
     // Resolve authenticated URLs for headless tasks (e.g., gmail.com → mail.google.com/mail/u/0/#inbox)
     const resolved = resolveAuthenticatedUrl(targetUrl);
     if (resolved !== targetUrl) {
@@ -1278,12 +1133,12 @@ async function toolNavigate(url: string): Promise<string> {
     }
 
     try {
-      await _overridePage.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+      await getOverridePage()!.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
     } catch (err: any) {
       return `Failed to navigate to ${targetUrl}: ${err?.message || 'unknown error'}. ${diagnoseNavError(err?.message, targetUrl)}`;
     }
-    await dismissPopups(_overridePage);
-    return getPageSnapshot(_overridePage);
+    await dismissPopups(getOverridePage()!);
+    return getPageSnapshot(getOverridePage()!);
   }
 
   // Interactive path: navigate via BrowserView (always works).
@@ -1315,14 +1170,14 @@ async function toolReadPage(url?: unknown): Promise<string> {
     const targetUrl = withProtocol(requestedUrl);
 
     // Isolated/headless context: navigate the isolated page directly.
-    if (_overridePage) {
+    if (getOverridePage()) {
       try {
-        await _overridePage.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+        await getOverridePage()!.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
       } catch (err: any) {
         return `Failed to read ${targetUrl}: ${err?.message || 'unknown error'}. ${diagnoseNavError(err?.message, targetUrl)}`;
       }
-      await dismissPopups(_overridePage);
-      const snapshot = await getPageSnapshot(_overridePage);
+      await dismissPopups(getOverridePage()!);
+      const snapshot = await getPageSnapshot(getOverridePage()!);
       return `[Headless URL read]\n${snapshot}\n\n[Note] This snapshot is optimized for analysis. Before clicking/typing on this URL, run browser_navigate + browser_read_page (without url) on the visible browser tab.`;
     }
 
@@ -1820,7 +1675,7 @@ async function toolScroll(directionInput: unknown, amountInput: unknown): Promis
 
 async function toolTab(action: string, tabId?: string, url?: string): Promise<string> {
   // Tab management is a BrowserView concept — not available in isolated contexts.
-  if (_overridePage) return 'Tab management is not available in headless mode.';
+  if (getOverridePage()) return 'Tab management is not available in headless mode.';
 
   switch (action) {
     case 'new': {
@@ -2199,7 +2054,7 @@ async function toolBatch(input: any): Promise<string> {
     return 'Each operation must include a valid url.';
   }
 
-  if (!_overridePage && !getActiveOrCreatePage()) {
+  if (!getOverridePage() && !getActiveOrCreatePage()) {
     const fallbackResults = await runBrowserViewBatchFallback(operations);
     return formatBrowserViewBatchFallback(fallbackResults);
   }
@@ -2209,7 +2064,7 @@ async function toolBatch(input: any): Promise<string> {
   const visualTabIds: string[] = [];
   let visualTabPromise: Promise<void> = Promise.resolve();
 
-  if (!_overridePage) {
+  if (!getOverridePage()) {
     // Navigate the visible BrowserView to the first URL immediately so the user
     // sees activity right away, before headless extraction starts.
     firstVisibleUrl = operations.map(op => op.url).find(shouldShowVisualTab);
@@ -2250,7 +2105,7 @@ async function toolBatch(input: any): Promise<string> {
 
   // Highlight extracted content in visual tabs and scroll to relevant sections
   // Visual enhancements — skip entirely for isolated contexts (headless tasks).
-  if (!_overridePage) {
+  if (!getOverridePage()) {
 
   // Map URLs to their extracted content for highlighting
   const urlToContent = new Map<string, string[]>();
@@ -2410,7 +2265,7 @@ async function toolBatch(input: any): Promise<string> {
     }, STALE_TAB_CLOSE_DELAY_MS);
   }
 
-  } // end !_overridePage visual enhancements
+  } // end !getOverridePage() visual enhancements
 
   // Store successful pages in SQLite cache and build compact references.
   // The LLM receives short summaries — it can use cache_read for full content.
@@ -2486,7 +2341,7 @@ async function toolBatch(input: any): Promise<string> {
 
 async function toolReadTabs(tabIdsInput?: unknown): Promise<string> {
   // Tab reading is a BrowserView concept — not available in isolated contexts.
-  if (_overridePage) return 'Tab reading is not available in headless mode.';
+  if (getOverridePage()) return 'Tab reading is not available in headless mode.';
 
   const tabs = listTabs();
   if (tabs.length === 0) return 'No tabs open.';
@@ -2651,8 +2506,8 @@ async function toolExtract(urlInput: unknown, tabIdInput: unknown, schemaInput: 
   try {
     if (!url && (!tabId || tabId === activeTabId)) {
       // In isolated mode, evaluate on the isolated page; otherwise use BrowserView.
-      const rawPageData: Record<string, unknown> | null = _overridePage
-        ? await _overridePage.evaluate(() => {
+      const rawPageData: Record<string, unknown> | null = getOverridePage()
+        ? await getOverridePage()!.evaluate(() => {
             const main = document.querySelector('main, article, [role="main"]') || document.body;
             const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 50).map((a) => ({
               text: (a.textContent || '').trim(),
@@ -2687,7 +2542,7 @@ async function toolExtract(urlInput: unknown, tabIdInput: unknown, schemaInput: 
     const targetUrl = url || (tabId ? getTabUrlById(tabId) : null);
     if (!targetUrl) return 'Unable to resolve target URL for extraction.';
 
-    if (!_overridePage && !getActiveOrCreatePage()) {
+    if (!getOverridePage() && !getActiveOrCreatePage()) {
       try {
         await managerNavigate(withProtocol(targetUrl));
         await waitForLoad(12_000).catch(() => undefined);
@@ -2836,7 +2691,7 @@ async function toolVisualExtract(urlInput: unknown, tabIdInput: unknown, fullPag
       const targetUrl = inputUrl || (tabId ? getTabUrlById(tabId) : null);
       if (!targetUrl) return 'Unable to resolve target URL for visual extraction.';
 
-      if (!_overridePage && !activePage) {
+      if (!getOverridePage() && !activePage) {
         sourceUrl = withProtocol(targetUrl);
         let policy = getDomainVisionPolicy(sourceUrl);
         await managerNavigate(sourceUrl);
@@ -3035,7 +2890,7 @@ async function toolSearchRich(query: string, entityTypeInput: unknown, extractIn
   if (!query.trim()) return 'Missing query.';
 
   // Fire-and-forget visual sync — skip for isolated contexts (headless tasks).
-  if (!_overridePage) {
+  if (!getOverridePage()) {
     const serpUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
     void managerNavigate(serpUrl).catch(() => {});
   }
@@ -3058,7 +2913,7 @@ async function toolSearchRich(query: string, entityTypeInput: unknown, extractIn
   }
 
   const topUrls = topResults.slice(0, 3).map((r) => withProtocol(r.url));
-  const useBrowserViewFallback = !_overridePage && !getActiveOrCreatePage();
+  const useBrowserViewFallback = !getOverridePage() && !getActiveOrCreatePage();
   const fetched = useBrowserViewFallback
     ? await runBrowserViewBatchFallback(topUrls.map((url) => ({ url, actions: ['extract'] })))
     : await getPlaywrightPool({ maxConcurrency: MAX_BATCH_CONCURRENCY }).execute(
@@ -3173,7 +3028,7 @@ async function toolNews(query: string): Promise<string> {
   if (!query.trim()) return 'Missing query.';
 
   // Fire-and-forget visual sync — skip for isolated contexts.
-  if (!_overridePage) {
+  if (!getOverridePage()) {
     const newsUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&tbm=nws`;
     void managerNavigate(newsUrl).catch(() => {});
   }
@@ -3199,7 +3054,7 @@ async function toolShopping(query: string): Promise<string> {
   if (!query.trim()) return 'Missing query.';
 
   // Fire-and-forget visual sync — skip for isolated contexts.
-  if (!_overridePage) {
+  if (!getOverridePage()) {
     const shopUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&tbm=shop`;
     void managerNavigate(shopUrl).catch(() => {});
   }
@@ -3225,7 +3080,7 @@ async function toolPlaces(query: string): Promise<string> {
   if (!query.trim()) return 'Missing query.';
 
   // Fire-and-forget visual sync — skip for isolated contexts.
-  if (!_overridePage) {
+  if (!getOverridePage()) {
     const mapsUrl = `https://www.google.com/maps/search/${encodeURIComponent(query)}`;
     void managerNavigate(mapsUrl).catch(() => {});
   }
@@ -3253,7 +3108,7 @@ async function toolImages(query: string): Promise<string> {
   if (!query.trim()) return 'Missing query.';
 
   // Fire-and-forget visual sync — skip for isolated contexts.
-  if (!_overridePage) {
+  if (!getOverridePage()) {
     const imgUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&tbm=isch`;
     void managerNavigate(imgUrl).catch(() => {});
   }
@@ -3297,9 +3152,9 @@ async function toolInteract(
   // Optional: navigate before executing steps
   if (url && url.trim()) {
     const targetUrl = withProtocol(url);
-    if (_overridePage) {
+    if (getOverridePage()) {
       try {
-        await _overridePage.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+        await getOverridePage()!.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
       } catch (err: any) {
         return `Navigation failed: ${err?.message || 'unknown'}`;
       }

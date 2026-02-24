@@ -1,8 +1,8 @@
 import { Page } from 'playwright';
 import type { LLMClient } from '../../llm/client';
 import { compressPageContent } from '../../content/compressor';
+import { withProtocol, clampText, parseJsonObject } from '../helpers';
 import {
-  MAX_EXTRACT_CHARS,
   ROI_ESCALATION_MIN_TEXT,
   type DomainVisionPolicy,
   type VisionCacheEntry,
@@ -43,24 +43,6 @@ export interface RoiRegion {
 }
 
 // ── Vision cache helpers ────────────────────────────────────────────────────────
-
-/**
- * Adds a protocol prefix if missing.
- * Local copy to avoid circular imports with tools.ts.
- */
-function withProtocol(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed) return 'about:blank';
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('about:') ||
-    trimmed.startsWith('file://')
-  ) {
-    return trimmed;
-  }
-  return `https://${trimmed}`;
-}
 
 export function makeVisionCacheKey(url: string | null, mode: 'roi' | 'full'): string {
   const normalizedUrl = url ? withProtocol(url) : 'active-page';
@@ -357,8 +339,6 @@ export async function llmExtract(
   pageData: Record<string, unknown>,
   schema: Record<string, string>,
   getClient: () => LLMClient | null,
-  clampText: (text: string, maxChars?: number) => string,
-  parseJsonObject: (text: string) => Record<string, unknown> | null,
 ): Promise<Record<string, unknown>> {
   const client = getClient();
   if (!client) {
@@ -398,8 +378,6 @@ export async function llmExtractFromText(
   sourceText: string,
   schema: Record<string, string>,
   getClient: () => LLMClient | null,
-  clampText: (text: string, maxChars?: number) => string,
-  parseJsonObject: (text: string) => Record<string, unknown> | null,
   extraInstructions?: string,
 ): Promise<Record<string, unknown>> {
   const client = getClient();

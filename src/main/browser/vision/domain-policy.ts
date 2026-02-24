@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import { store } from '../../store';
+import { withProtocol } from '../helpers';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 export const MAX_EXTRACT_CHARS = 16_000; // ~4000 tokens heuristic
@@ -51,24 +52,6 @@ export function hashToken(value: string): string {
 
 export function normalizeDomain(value: string): string {
   return value.trim().toLowerCase();
-}
-
-/**
- * Adds a protocol prefix if missing.
- * Duplicated from tools.ts to avoid circular imports.
- */
-function withProtocol(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed) return 'about:blank';
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('about:') ||
-    trimmed.startsWith('file://')
-  ) {
-    return trimmed;
-  }
-  return `https://${trimmed}`;
 }
 
 export function getDomainFromUrl(url: string | null): string {
