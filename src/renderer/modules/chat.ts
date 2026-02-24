@@ -1,10 +1,11 @@
-import type { DocumentAttachment, DocumentMeta, ImageAttachment, ToolCall } from '../../shared/types';
+import type { DocumentAttachment, DocumentMeta, ImageAttachment, SourceReference, ToolCall } from '../../shared/types';
 import { hideArcade, resetArcadeDismissed, showArcade } from '../arcade/menu';
 import { fetchAndShowDashboard, hideDashboard, resetDashboardCache } from './dashboard';
 import { clearPendingAttachments, renderMessageImages, showAttachmentError } from './attachments';
 import { closeBrowserMenu, handleOutsideClick, handleSourceLinkClick } from './browser';
 import { renderMessageDocuments } from './documents';
 import { escapeHtml, handleCodeCopyClick, renderMarkdown } from './markdown';
+import { attachAssistantFeedback } from './message-feedback';
 import {
   appState,
   CHAT_TAB_TITLE_MAX,
@@ -17,10 +18,121 @@ import {
   type ChatTab,
 } from './state';
 import { appendError, handleOutputWheel, hideThinking, isOutputNearBottom, scrollToBottom, setStreaming, updateOutputAutoFollowState } from './stream';
-import { startActivityFeed, renderStaticActivityFeed } from './activity-feed';
+import { renderStaticActivityFeed } from './activity-feed';
 import { startEnhancedActivityFeed } from './enhanced-activity-feed';
 import { beginActivityPulse, resetActivityPulse } from './activity-pulse';
-import { resetToolActivity } from './tool-activity';
+
+// ---------------------------------------------------------------------------
+// Sources tracking — accumulated during streaming, rendered on stream end
+// ---------------------------------------------------------------------------
+
+let pendingSources: SourceReference[] = [];
+
+function deduplicateSources(sources: SourceReference[]): SourceReference[] {
+  const seen = new Set<string>();
+  const result: SourceReference[] = [];
+  for (const src of sources) {
+    if (seen.has(src.url)) continue;
+    seen.add(src.url);
+    result.push(src);
+  }
+  return result;
+}
+
+function renderSourcesSection(container: HTMLElement, sources: SourceReference[]): void {
+  const deduped = deduplicateSources(sources);
+  if (deduped.length === 0) return;
+
+  const details = document.createElement('details');
+  details.className = 'sources-section';
+
+  const summary = document.createElement('summary');
+  summary.className = 'sources-header';
+  summary.textContent = `${deduped.length} source${deduped.length === 1 ? '' : 's'} consulted`;
+  details.appendChild(summary);
+
+  const list = document.createElement('div');
+  list.className = 'sources-list';
+
+  for (const src of deduped) {
+    const link = document.createElement('a');
+    link.className = 'source-item';
+    link.href = src.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = src.title || src.url;
+
+    const favicon = document.createElement('img');
+    favicon.className = 'source-favicon';
+    favicon.width = 14;
+    favicon.height = 14;
+    favicon.src = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(src.domain)}&sz=32`;
+    favicon.alt = '';
+    favicon.loading = 'lazy';
+    link.appendChild(favicon);
+
+    const text = document.createElement('span');
+    text.className = 'source-text';
+    text.textContent = src.title || src.url;
+    link.appendChild(text);
+
+    const domain = document.createElement('span');
+    domain.className = 'source-domain';
+    domain.textContent = src.domain;
+    link.appendChild(domain);
+
+    if (src.date) {
+      const date = document.createElement('span');
+      date.className = 'source-date';
+      date.textContent = src.date;
+      link.appendChild(date);
+    }
+
+    list.appendChild(link);
+  }
+
+  details.appendChild(list);
+  container.appendChild(details);
+}
+
+function initSourceListeners(): void {
+  window.api.onResearchSources((payload) => {
+    if (payload.sources) {
+      pendingSources.push(...payload.sources);
+    }
+  });
+
+  window.api.onSearchSources((payload) => {
+    if (payload.sources) {
+      pendingSources.push(...payload.sources);
+    }
+  });
+
+  // When the stream ends, attach accumulated sources to the last assistant message
+  window.api.onStreamEnd(() => {
+    if (pendingSources.length === 0) return;
+
+    const sources = [...pendingSources];
+    pendingSources = [];
+
+    // Defer so that stream.ts finalizeAssistantMessage() completes first
+    requestAnimationFrame(() => {
+      const assistantMessages = elements.outputEl.querySelectorAll('.assistant-content');
+      const lastAssistant = assistantMessages.length > 0
+        ? (assistantMessages[assistantMessages.length - 1] as HTMLElement)
+        : null;
+
+      if (lastAssistant) {
+        renderSourcesSection(lastAssistant, sources);
+      }
+    });
+  });
+
+  // Clear pending sources when conversation resets
+  document.addEventListener('clawdia:conversation:reset', () => {
+    pendingSources = [];
+  });
+}
 
 // ============================================================
 // STRUCTURAL MAP (from pre-split renderer audit)
@@ -38,6 +150,8 @@ import { resetToolActivity } from './tool-activity';
 // ============================================================
 
 export function initChat(): void {
+  initSourceListeners();
+
   const chatScrollRegion = elements.outputEl.parentElement;
   if (chatScrollRegion) {
     setupScrollChevrons(elements.outputEl, chatScrollRegion as HTMLElement);
@@ -115,6 +229,13 @@ export function initChat(): void {
   // Auto-refresh when external source updates a conversation
   window.api.onChatUpdated(({ conversationId }) => {
     if (conversationId === appState.activeChatTabId) {
+      // Avoid full chat re-render while transient activity UI is present.
+      // switchChatTab() dispatches conversation:reset and clears the running
+      // tool feed from the current turn, which causes it to "disappear".
+      const hasTransientActivity = Boolean(
+        elements.outputEl.querySelector('.enhanced-activity-feed')
+      );
+      if (appState.isStreaming || hasTransientActivity) return;
       void switchChatTab(conversationId, { persistState: false, restoreScroll: false, clearInput: false });
     }
   });
@@ -398,6 +519,7 @@ function renderConversationMessages(messages: Array<{ role: string; content: str
       const wrapper = document.createElement('div');
       wrapper.className = 'assistant-content';
       wrapper.innerHTML = renderMarkdown(msg.content);
+      attachAssistantFeedback(wrapper, msg.content);
       elements.outputEl.appendChild(wrapper);
     }
   }
@@ -639,7 +761,6 @@ async function sendMessage(): Promise<void> {
 
   setStreaming(true);
   resetActivityPulse();
-  resetToolActivity();  // Reset tool activity panel for new message
   beginActivityPulse();
   appState.fullStreamBuffer = '';
   const requestMessageId = crypto.randomUUID();

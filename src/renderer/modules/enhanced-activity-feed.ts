@@ -1,7 +1,56 @@
-import { elements } from './state';
+import { elements, appState } from './state';
 import type { ApprovalRequest } from '../../shared/autonomy';
+import type { ToolTrailEntry } from '../../shared/types';
 
 type StepStatus = 'running' | 'success' | 'error' | 'warning' | 'skipped' | 'blocked' | 'denied';
+
+/** Tool names that represent meaningful research steps (shown in trail) */
+const TRAIL_WORTHY_TOOLS = new Set([
+  'browser_search', 'browser_search_rich', 'browser_news', 'browser_shopping',
+  'browser_navigate', 'browser_batch', 'browser_extract',
+  'deep_research', 'create_document',
+  'shell_exec',
+]);
+
+/** Tool names to always exclude from trail (internal plumbing) */
+const TRAIL_EXCLUDED_TOOLS = new Set([
+  'browser_read_tabs', 'cache_read', 'browser_observe', 'browser_screenshot',
+  'browser_read_page', 'sequential_thinking', 'vault_search', 'vault_ingest',
+  'directory_tree', 'browser_press_key',
+]);
+
+function isTrailWorthy(toolName: string): boolean {
+  if (TRAIL_EXCLUDED_TOOLS.has(toolName)) return false;
+  return TRAIL_WORTHY_TOOLS.has(toolName);
+}
+
+function trailLabel(toolName: string, args: Record<string, unknown>): string {
+  switch (toolName) {
+    case 'browser_search':
+    case 'browser_search_rich':
+      return `Searched: "${(args.query as string) || ''}"`;
+    case 'browser_navigate':
+      return `Read: ${(args.url as string) || ''}`;
+    case 'browser_batch': {
+      const urls = Array.isArray(args.urls) ? args.urls.length : '?';
+      return `Batch: ${urls} pages`;
+    }
+    case 'deep_research':
+      return `Deep research: "${(args.topic as string) || ''}"`;
+    case 'browser_news':
+      return `News: "${(args.query as string) || ''}"`;
+    case 'browser_shopping':
+      return `Shopping: "${(args.query as string) || ''}"`;
+    case 'browser_extract':
+      return `Extracted: ${(args.url as string) || 'page content'}`;
+    case 'create_document':
+      return `Created: ${(args.filename as string) || 'document'}`;
+    case 'shell_exec':
+      return `Ran: ${(args.command as string) || 'command'}`;
+    default:
+      return toolName;
+  }
+}
 
 interface StepRow {
   el: HTMLDivElement;
@@ -732,6 +781,27 @@ class EnhancedActivityFeed {
 
     // Hide cancel button
     this.cancelEl.style.display = 'none';
+
+    // Build research trail from trail-worthy steps
+    const trail: ToolTrailEntry[] = [];
+    for (const step of this.steps.values()) {
+      if ((step.status === 'success' || step.status === 'warning') && isTrailWorthy(step.toolName)) {
+        const durationMs = step.durationEl.textContent
+          ? parseFloat(step.durationEl.textContent) * (step.durationEl.textContent.endsWith('ms') ? 1 : 1000)
+          : undefined;
+        trail.push({
+          toolName: step.toolName,
+          label: trailLabel(step.toolName, step.args),
+          url: (step.args.url as string) || undefined,
+          durationMs: Number.isFinite(durationMs) ? durationMs : undefined,
+        });
+      }
+    }
+
+    if (trail.length > 0) {
+      this.container.dataset.trail = JSON.stringify(trail);
+      this.container.dataset.trailCount = String(trail.length);
+    }
   }
 
   destroy(): void {
@@ -745,7 +815,24 @@ class EnhancedActivityFeed {
 let activeFeed: EnhancedActivityFeed | null = null;
 
 export function startEnhancedActivityFeed(anchor: HTMLElement): void {
+  // Destroy any previous feed before creating a new one so stale DOM/state
+  // never bleeds into the next response.
+  if (activeFeed) {
+    activeFeed.destroy();
+    activeFeed = null;
+  }
   activeFeed = new EnhancedActivityFeed(anchor);
+}
+
+function ensureActiveFeed(): EnhancedActivityFeed | null {
+  if (activeFeed) return activeFeed;
+  const userMessages = elements.outputEl.querySelectorAll('.user-message');
+  const anchor = userMessages.length > 0
+    ? (userMessages[userMessages.length - 1] as HTMLElement)
+    : null;
+  if (!anchor) return null;
+  activeFeed = new EnhancedActivityFeed(anchor);
+  return activeFeed;
 }
 
 export function destroyEnhancedActivityFeed(): void {
@@ -758,23 +845,27 @@ export function destroyEnhancedActivityFeed(): void {
 export function initEnhancedActivityFeed(): void {
   // Wire IPC listeners
   window.api.onToolExecStart((payload) => {
-    if (!activeFeed) return;
-    activeFeed.addStep(payload.toolId, payload.toolName, payload.args || {});
+    const feed = ensureActiveFeed();
+    if (!feed) return;
+    feed.addStep(payload.toolId, payload.toolName, payload.args || {});
   });
 
   window.api.onToolExecComplete((payload) => {
-    if (!activeFeed) return;
-    activeFeed.updateStep(payload.toolId, payload.status, payload.duration, payload.summary, payload.stderr);
+    const feed = ensureActiveFeed();
+    if (!feed) return;
+    feed.updateStep(payload.toolId, payload.status, payload.duration, payload.summary, payload.stderr);
   });
 
   window.api.onToolStepProgress((payload) => {
-    if (!activeFeed) return;
-    activeFeed.addSubStep(payload.toolId, payload.stepIndex, payload.action, payload.status, payload.duration);
+    const feed = ensureActiveFeed();
+    if (!feed) return;
+    feed.addSubStep(payload.toolId, payload.stepIndex, payload.action, payload.status, payload.duration);
   });
 
   window.api.onToolLoopComplete((payload) => {
-    if (!activeFeed) return;
-    activeFeed.complete(payload.totalDuration);
+    const feed = ensureActiveFeed();
+    if (!feed) return;
+    feed.complete(payload.totalDuration);
   });
 
   // Approval integration
@@ -803,8 +894,13 @@ export function initEnhancedActivityFeed(): void {
   }
 }
 
-// Reset feed when new chat tab is loaded or cleared
+// Reset feed when new chat tab is loaded or cleared.
+// Guard: never destroy mid-flight — if streaming is active the feed is still
+// receiving TOOL_EXEC_START/COMPLETE events. Destroying it now would null out
+// activeFeed, causing ensureActiveFeed() to create a duplicate feed that misses
+// already-fired start events and shows 0 steps on complete → everything hidden.
 document.addEventListener('clawdia:conversation:reset', () => {
+  if (appState.isStreaming) return;
   destroyEnhancedActivityFeed();
 });
 
