@@ -3,7 +3,6 @@ import {
   createTab,
   switchTab,
   closeTab,
-  getActiveTabId,
   listTabs,
   executeInBrowserView,
   captureBrowserViewScreenshot,
@@ -25,11 +24,7 @@ import { createLogger, perfLog } from '../logger';
 import { compressPageContent } from '../content/compressor';
 import {
   storePage,
-  getPageByUrl,
-  getPageReference,
-  CACHE_MAX_AGE,
 } from '../cache/search-cache';
-import { store } from '../store';
 import { siteKnowledge } from '../learning';
 import { resolveAuthenticatedUrl } from '../tasks/service-urls';
 import {
@@ -37,8 +32,6 @@ import {
 } from './vision';
 import {
   withProtocol,
-  clampText,
-  parseJsonObject,
   getActiveOrCreatePage,
   getOverridePage,
   setOverridePage,
@@ -47,14 +40,11 @@ import {
 } from './helpers';
 import {
   toolClick,
-  tryClickRef,
   isPlatformWithFallback,
   focusPlatformComposer,
   type ClickToolDeps,
   toolBatch,
   toolReadTabs,
-  runBrowserViewBatchFallback,
-  MAX_BATCH_CONCURRENCY,
   toolExtract,
   toolVisualExtract,
   toolSearchRich,
