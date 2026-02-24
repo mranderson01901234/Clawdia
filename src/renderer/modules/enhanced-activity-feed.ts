@@ -802,6 +802,13 @@ class EnhancedActivityFeed {
       this.container.dataset.trail = JSON.stringify(trail);
       this.container.dataset.trailCount = String(trail.length);
     }
+
+    // Mark as completed so the reset listener preserves it in the DOM
+    this.container.classList.add('completed');
+  }
+
+  get isCompleted(): boolean {
+    return this.container.classList.contains('completed');
   }
 
   destroy(): void {
@@ -899,8 +906,13 @@ export function initEnhancedActivityFeed(): void {
 // receiving TOOL_EXEC_START/COMPLETE events. Destroying it now would null out
 // activeFeed, causing ensureActiveFeed() to create a duplicate feed that misses
 // already-fired start events and shows 0 steps on complete → everything hidden.
+// Also: completed feeds are part of the visible conversation history — preserve
+// them so tool activity remains visible after the response finishes. They'll be
+// naturally replaced when startEnhancedActivityFeed() creates a new feed for
+// the next message, or hydrated from stored toolCalls on conversation reload.
 document.addEventListener('clawdia:conversation:reset', () => {
   if (appState.isStreaming) return;
+  if (activeFeed?.isCompleted) return;
   destroyEnhancedActivityFeed();
 });
 

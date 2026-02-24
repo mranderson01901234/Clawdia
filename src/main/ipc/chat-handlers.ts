@@ -75,6 +75,15 @@ export function registerChatHandlers(deps: ChatHandlerDeps): void {
     getSelectedModel, conversationManager, wrapWindow, solicitorApproval,
     getActiveToolLoop, setActiveToolLoop,
   } = deps;
+  let fallbackConversationManager: ConversationManager | null = null;
+  const getConversationManagerSafe = (): ConversationManager => {
+    if (conversationManager) return conversationManager;
+    if (!fallbackConversationManager) {
+      log.error('[chat] conversationManager dependency missing; creating fallback manager');
+      fallbackConversationManager = new ConversationManager(store);
+    }
+    return fallbackConversationManager;
+  };
 
   handleValidated(IPC.CHAT_SEND, ipcSchemas[IPC.CHAT_SEND], async (_event, payload) => {
     const { conversationId, message, images, documents, messageId } = payload;
@@ -101,7 +110,7 @@ export function registerChatHandlers(deps: ChatHandlerDeps): void {
         messageId,
         emitter: wrapWindow(win),
         client,
-        conversationManager,
+        conversationManager: getConversationManagerSafe(),
         images,
         documents,
         requestApproval: solicitorApproval,
@@ -137,28 +146,28 @@ export function registerChatHandlers(deps: ChatHandlerDeps): void {
   handleValidated(IPC.CHAT_NEW, ipcSchemas[IPC.CHAT_NEW], async () => {
     safeClearPrefetchCache();
     strategyCache.clear();
-    const conv = conversationManager.create();
+    const conv = getConversationManagerSafe().create();
     clearTaskApprovals(conv.id);
     return { id: conv.id };
   });
 
-  handleValidated(IPC.CHAT_LIST, ipcSchemas[IPC.CHAT_LIST], async () => conversationManager.list());
+  handleValidated(IPC.CHAT_LIST, ipcSchemas[IPC.CHAT_LIST], async () => getConversationManagerSafe().list());
 
   handleValidated(IPC.CHAT_LOAD, ipcSchemas[IPC.CHAT_LOAD], async (_event, payload) => {
     const { id } = payload;
     safeClearPrefetchCache();
-    return conversationManager.get(id);
+    return getConversationManagerSafe().get(id);
   });
 
   handleValidated(IPC.CHAT_DELETE, ipcSchemas[IPC.CHAT_DELETE], async (_event, payload) => {
     const { id } = payload;
-    conversationManager.delete(id);
+    getConversationManagerSafe().delete(id);
     safeClearPrefetchCache();
     return { deleted: true };
   });
 
   handleValidated(IPC.CHAT_GET_TITLE, ipcSchemas[IPC.CHAT_GET_TITLE], async (_event, payload) => {
-    return conversationManager.getTitle(payload.id);
+    return getConversationManagerSafe().getTitle(payload.id);
   });
 
   handleValidated(IPC.CHAT_TABS_GET_STATE, ipcSchemas[IPC.CHAT_TABS_GET_STATE], async () => {

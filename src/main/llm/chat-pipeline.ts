@@ -146,11 +146,13 @@ export async function processChatMessage(
     }
 
     // 4c. Save messages to conversation history
+    const toolCalls = loop.getToolCallSummary();
     conversationManager.addMessage(conversation.id, {
       role: 'user',
       content: message || '[Empty message]',
       images,
       documents: documentMetas,
+      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
     });
     conversationManager.addMessage(conversation.id, {
       role: 'assistant',

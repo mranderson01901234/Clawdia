@@ -1,7 +1,7 @@
 import { elements, appState } from './state';
-import { getModelConfig, DEFAULT_MODEL } from '../../shared/models';
+import { getModelConfig, getModelProvider, getModelsForProvider, DEFAULT_MODEL } from '../../shared/models';
 
-type Metric = 'input' | 'output' | 'cost';
+type Metric = 'input' | 'cached' | 'output' | 'cost';
 
 function formatNumber(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
@@ -14,10 +14,22 @@ function formatCost(value: number): string {
   return `$${value.toFixed(2)}`;
 }
 
+function resolveCostModelConfig(model: string) {
+  const direct = getModelConfig(model);
+  if (direct) return direct;
+  const provider = getModelProvider(model);
+  const providerFallback = getModelsForProvider(provider)[0];
+  if (providerFallback) return providerFallback;
+  return getModelConfig(DEFAULT_MODEL);
+}
+
 function calculateCost(model: string, input: number, output: number, cacheRead: number, cacheCreate: number): number {
-  const cfg = getModelConfig(model) || getModelConfig(DEFAULT_MODEL);
+  const cfg = resolveCostModelConfig(model);
   if (!cfg) return 0;
-  const freshInput = Math.max(input - cacheRead - cacheCreate, 0);
+  // Anthropic reports fresh input separately from cache usage, while other
+  // providers may report total prompt tokens with cache=0. Treat `input` as
+  // billable fresh input and apply cache costs independently.
+  const freshInput = Math.max(input, 0);
   const costInput = (freshInput / 1_000_000) * cfg.inputCostPerMTok;
   const costOutput = (output / 1_000_000) * cfg.outputCostPerMTok;
   const costCacheRead = (cacheRead / 1_000_000) * cfg.cacheReadCostPerMTok;
@@ -34,7 +46,7 @@ type Totals = {
   cost: number;
 };
 
-const STORAGE_KEY = 'clawdia.token-totals.v1';
+const STORAGE_KEY = 'clawdia.token-totals.v2';
 
 function loadTotals(): Totals {
   try {
@@ -72,7 +84,11 @@ class TokenTracker {
     this.host.innerHTML = `
       <div class="token-stats__bar">
         <span class="token-stats__metric" data-metric="input">
-          <span class="token-stats__label">in</span>
+          <span class="token-stats__label">in_fresh</span>
+          <span class="token-stats__value">0</span>
+        </span>
+        <span class="token-stats__metric" data-metric="cached">
+          <span class="token-stats__label">in_cached</span>
           <span class="token-stats__value">0</span>
         </span>
         <span class="token-stats__metric" data-metric="output">
@@ -92,7 +108,7 @@ class TokenTracker {
   }
 
   update(data: import('../../shared/types').TokenUsageUpdateEvent): void {
-    this.totals.input += data.inputTokens;
+    this.totals.input += data.inputTokens || 0;
     this.totals.output += data.outputTokens;
     this.totals.cacheRead += data.cacheReadTokens;
     this.totals.cacheCreate += data.cacheCreateTokens;
@@ -112,6 +128,7 @@ class TokenTracker {
 
   private renderBar(): void {
     this.setMetric('input', formatNumber(this.totals.input));
+    this.setMetric('cached', formatNumber(this.totals.cacheRead + this.totals.cacheCreate));
     this.setMetric('output', formatNumber(this.totals.output));
     this.setMetric('cost', formatCost(this.totals.cost));
   }

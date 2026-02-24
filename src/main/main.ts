@@ -108,7 +108,7 @@ log.info(`CDP debug port: ${REMOTE_DEBUGGING_PORT}`);
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let trayFirstMinimize = true; // Show notification only on first minimize-to-tray
-let conversationManager: ConversationManager;
+const conversationManager = new ConversationManager(store);
 let activeToolLoop: ToolLoop | null = null;
 let dashboardExecutor: DashboardExecutor | null = null;
 let taskScheduler: TaskScheduler | null = null;
@@ -482,7 +482,6 @@ function createWindow(): void {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.webContents.send(event, payload);
   });
-  conversationManager = new ConversationManager(store);
 
   const DEV_LOAD_URL = 'http://localhost:5173';
   const MAX_LOAD_RETRIES = 5;

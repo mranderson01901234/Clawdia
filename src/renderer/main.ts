@@ -9,7 +9,6 @@ import { initSetup, setSetupMode } from './modules/setup';
 import { appState, elements, initElements } from './modules/state';
 import { initStream } from './modules/stream';
 import { initAffirmationWidget } from './modules/affirmation-widget';
-import { initActivityFeed } from './modules/activity-feed';
 import { initEnhancedActivityFeed } from './modules/enhanced-activity-feed';
 import { initActivityPulse } from './modules/activity-pulse';
 import { initTokenStats } from './modules/token-stats';
@@ -18,6 +17,7 @@ import { initAutonomyMode } from './modules/autonomy-mode';
 import { initApprovalPanel } from './modules/approval-panel';
 import { initTaskView, showTaskView, hideTaskView, highlightTaskInView } from './modules/task-view';
 import { initTimeline, loadTimeline } from './modules/security-timeline';
+import { initExecutorsView, loadExecutorsView } from './modules/executors-view';
 
 function initClock(): void {
   const clockElement = document.getElementById('header-clock');
@@ -37,7 +37,13 @@ function initClock(): void {
   setInterval(updateClock, 60000);
 }
 
-function switchView(view: 'chat' | 'tasks' | 'conversations' | 'settings' | 'timeline' | 'telegram'): void {
+function switchView(view: 'chat' | 'tasks' | 'conversations' | 'settings' | 'timeline' | 'telegram' | 'executors'): void {
+  // Keep active tool-call execution anchored in chat UI.
+  // This prevents background focus events from pulling users out of chat mid-run.
+  if (appState.isStreaming && appState.activeView === 'chat' && view !== 'chat') {
+    return;
+  }
+
   if (appState.activeView === view) return;
   appState.activeView = view;
 
@@ -47,6 +53,7 @@ function switchView(view: 'chat' | 'tasks' | 'conversations' | 'settings' | 'tim
     { btn: elements.navChatBtn, active: chatOrConvActive },
     { btn: elements.navTasksBtn, active: view === 'tasks' },
     { btn: elements.navTimelineBtn, active: view === 'timeline' },
+    { btn: elements.navExecutorsBtn, active: view === 'executors' },
     { btn: elements.navTelegramBtn, active: view === 'telegram' },
     { btn: elements.navSettingsBtn, active: view === 'settings' },
   ];
@@ -59,6 +66,7 @@ function switchView(view: 'chat' | 'tasks' | 'conversations' | 'settings' | 'tim
   elements.chatAppShell.classList.toggle('hidden', !showChat);
   elements.taskView.classList.toggle('hidden', view !== 'tasks');
   elements.timelineView.classList.toggle('hidden', view !== 'timeline');
+  elements.executorsView.classList.toggle('hidden', view !== 'executors');
   elements.conversationsView.classList.toggle('hidden', view !== 'conversations');
   elements.settingsView.classList.toggle('hidden', view !== 'settings');
 
@@ -78,6 +86,10 @@ function switchView(view: 'chat' | 'tasks' | 'conversations' | 'settings' | 'tim
 
   if (view === 'timeline') {
     void loadTimeline();
+  }
+
+  if (view === 'executors') {
+    void loadExecutorsView();
   }
 
   if (view === 'telegram') {
@@ -104,6 +116,7 @@ function initSidebarNav(): void {
 
   elements.navTasksBtn.addEventListener('click', () => switchView('tasks'));
   elements.navTimelineBtn.addEventListener('click', () => switchView('timeline'));
+  elements.navExecutorsBtn.addEventListener('click', () => switchView('executors'));
   elements.navTelegramBtn.addEventListener('click', () => switchView('telegram'));
   elements.navSettingsBtn.addEventListener('click', () => switchView('settings'));
 
@@ -142,7 +155,6 @@ async function init(): Promise<void> {
   initDocuments();
   initAttachments();
   initStream();
-  initActivityFeed();
   initEnhancedActivityFeed(); // Initialize enhanced activity feed
   initActivityPulse();
   initTokenStats();
@@ -152,8 +164,8 @@ async function init(): Promise<void> {
   initChat();
   initTaskNotifications();
   initTaskView();
+  initExecutorsView();
   initSidebarNav();
-  initAffirmationWidget();
   initAffirmationWidget();
   initVaultUI();
   void initAutonomyMode();

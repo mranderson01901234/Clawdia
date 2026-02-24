@@ -158,7 +158,7 @@ export const appState = {
   visibleAddressSuggestions: [] as string[],
   highlightedAddressSuggestionIndex: -1,
   currentBrowserUrl: '',  // tracks the actual URL of the active browser tab
-  activeView: 'chat' as 'chat' | 'tasks' | 'conversations' | 'settings' | 'timeline',
+  activeView: 'chat' as 'chat' | 'tasks' | 'conversations' | 'settings' | 'timeline' | 'telegram' | 'executors',
 };
 
 export const elements = {} as {
@@ -201,6 +201,7 @@ export const elements = {} as {
   cancelChangeApiKeyBtn: HTMLButtonElement;
   changeApiKeyErrorEl: HTMLParagraphElement;
   serperKeyInput: HTMLInputElement;
+  braveKeyInput: HTMLInputElement;
   serpapiKeyInput: HTMLInputElement;
   bingKeyInput: HTMLInputElement;
   searchBackendSelect: HTMLSelectElement;
@@ -265,11 +266,14 @@ export const elements = {} as {
   navTasksBtn: HTMLButtonElement;
   navTasksBadge: HTMLSpanElement;
   navTimelineBtn: HTMLButtonElement;
+  navExecutorsBtn: HTMLButtonElement;
   navTelegramBtn: HTMLButtonElement;
   navSettingsBtn: HTMLButtonElement;
   taskView: HTMLDivElement;
   tvContent: HTMLDivElement;
   timelineView: HTMLDivElement;
+  executorsView: HTMLDivElement;
+  executorsBody: HTMLDivElement;
   tlEvents: HTMLDivElement;
   tlEmpty: HTMLDivElement;
   tlFilters: HTMLDivElement;
@@ -332,6 +336,7 @@ export function initElements(): void {
   elements.cancelChangeApiKeyBtn = required<HTMLButtonElement>('cancel-change-api-key-btn');
   elements.changeApiKeyErrorEl = required<HTMLParagraphElement>('change-api-key-error');
   elements.serperKeyInput = required<HTMLInputElement>('serper-key');
+  elements.braveKeyInput = required<HTMLInputElement>('brave-key');
   elements.serpapiKeyInput = required<HTMLInputElement>('serpapi-key');
   elements.bingKeyInput = required<HTMLInputElement>('bing-key');
   elements.searchBackendSelect = required<HTMLSelectElement>('search-backend-select');
@@ -396,11 +401,14 @@ export function initElements(): void {
   elements.navTasksBtn = required<HTMLButtonElement>('nav-tasks');
   elements.navTasksBadge = required<HTMLSpanElement>('nav-tasks-badge');
   elements.navTimelineBtn = required<HTMLButtonElement>('nav-timeline');
+  elements.navExecutorsBtn = required<HTMLButtonElement>('nav-executors');
   elements.navTelegramBtn = required<HTMLButtonElement>('nav-telegram');
   elements.navSettingsBtn = required<HTMLButtonElement>('nav-settings');
   elements.taskView = required<HTMLDivElement>('task-view');
   elements.tvContent = required<HTMLDivElement>('tv-content');
   elements.timelineView = required<HTMLDivElement>('timeline-view');
+  elements.executorsView = required<HTMLDivElement>('executors-view');
+  elements.executorsBody = required<HTMLDivElement>('executors-body');
   elements.tlEvents = required<HTMLDivElement>('tl-events');
   elements.tlEmpty = required<HTMLDivElement>('tl-empty');
   elements.tlFilters = required<HTMLDivElement>('tl-filters');

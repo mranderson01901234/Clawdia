@@ -106,3 +106,63 @@ export function dedupeFinalResponseText(text: string): string {
 
   return joined.trim();
 }
+
+/**
+ * Remove non-user-facing tool narration and duplicate URL-only lines from
+ * assistant output before streaming/final rendering.
+ */
+export function cleanUserFacingResponse(text: string): string {
+  if (!text) return '';
+  const lines = text.split('\n');
+
+  const TOOL_PREAMBLE_RE =
+    /^(?:i\s+(?:already|have|just)\s+(?:executed|called|ran|used|completed)\b|i\s+(?:used|called)\s+the\b|let\s+me\s+(?:provide|share|give)\b|here(?:'s| is)\s+(?:the|your)\s+(?:comprehensive|consolidated|complete)\s+(?:results?|response))/i;
+  const URL_LABEL_RE = /^-?\s*url:\s*https?:\/\/\S+/i;
+  const STANDALONE_URL_RE = /^-?\s*https?:\/\/\S+\s*$/i;
+  const ORPHAN_PROTOCOL_RE = /^https?:\s*$/i;
+
+  const kept: string[] = [];
+  let skippedPreamble = false;
+  let idx = 0;
+  while (idx < lines.length) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed) {
+      if (skippedPreamble) break;
+      idx += 1;
+      continue;
+    }
+    if (TOOL_PREAMBLE_RE.test(trimmed)) {
+      skippedPreamble = true;
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  const bodyStart = idx;
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (URL_LABEL_RE.test(trimmed) || ORPHAN_PROTOCOL_RE.test(trimmed)) {
+      continue;
+    }
+    if (STANDALONE_URL_RE.test(trimmed)) {
+      const prev = kept.length > 0 ? kept[kept.length - 1].trim() : '';
+      if (!prev || /\]\(https?:\/\/|https?:\/\/|(?:^|\s)[\w.-]+\.[a-z]{2,}(?:\b|\/)/i.test(prev)) {
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+
+  const compacted: string[] = [];
+  let lastFingerprint = '';
+  for (const line of kept) {
+    const fp = normalizeTextFingerprint(line);
+    if (fp && fp === lastFingerprint) continue;
+    compacted.push(line);
+    lastFingerprint = fp;
+  }
+
+  return compacted.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}

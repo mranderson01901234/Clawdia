@@ -27,7 +27,7 @@ export class ValidationError extends Error {
 
 const MODEL_IDS = PROVIDER_MODEL_OPTIONS.map((model) => model.id);
 const PROVIDERS = [...SUPPORTED_PROVIDERS] as const;
-const SEARCH_BACKENDS = ['serper', 'serpapi', 'bing', 'playwright'] as const;
+const SEARCH_BACKENDS = ['serper', 'brave', 'serpapi', 'bing', 'playwright'] as const;
 const LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const;
 const ANTHROPIC_KEY_PATTERN = /^sk-ant-[a-zA-Z0-9_-]+$/;
 const GEMINI_KEY_PATTERN = /^AIza[0-9A-Za-z_-]{32,}$/;
@@ -45,6 +45,7 @@ export type SettingsKey =
   | 'selectedProvider'
   | 'selectedModel'
   | 'serper_api_key'
+  | 'brave_api_key'
   | 'serpapi_api_key'
   | 'bing_api_key'
   | 'search_backend'
@@ -83,6 +84,14 @@ export interface IdPayload {
 export interface ChatTabsSetStatePayload {
   tabIds: string[];
   activeId: string | null;
+}
+
+export interface ChatFeedbackPayload {
+  conversationId?: string;
+  vote: 'up' | 'down';
+  assistantText: string;
+  provider?: LLMProvider;
+  model?: string;
 }
 
 export interface ApiKeySetPayload {
@@ -189,6 +198,34 @@ export interface ActionAddItemPayload {
   type: string;
   payload: any;
   sequenceOrder: number;
+}
+
+export interface ExecutorsSetModePayload {
+  mode: 'off' | 'shadow' | 'live';
+}
+
+export interface ExecutorsUpsertSpecPayload {
+  id?: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  matcher: Record<string, unknown>;
+  steps: Array<{ toolName: string; inputTemplate: Record<string, unknown> }>;
+  postProcess?: { summarizeWithLlm?: boolean; maxTokens?: number };
+}
+
+export interface ExecutorsSetSpecEnabledPayload {
+  id: string;
+  enabled: boolean;
+}
+
+export interface ExecutorsDeleteSpecPayload {
+  id: string;
+}
+
+export interface ExecutorsBuildNowPayload {
+  force?: boolean;
+  keys?: string[];
 }
 
 function ok<T>(data: T): ValidationSuccess<T> {
@@ -487,6 +524,7 @@ const settingsKeyValidator = isStringOneOf<SettingsKey>('key', [
   'selectedProvider',
   'selectedModel',
   'serper_api_key',
+  'brave_api_key',
   'serpapi_api_key',
   'bing_api_key',
   'search_backend',
@@ -507,6 +545,7 @@ const settingsValueValidatorByKey: Record<SettingsKey, Validator<unknown>> = {
   selectedProvider: isStringOneOf('value', PROVIDERS),
   selectedModel: isStringOneOf('value', MODEL_IDS),
   serper_api_key: isString('value'),
+  brave_api_key: isString('value'),
   serpapi_api_key: isString('value'),
   bing_api_key: isString('value'),
   search_backend: isStringOneOf('value', SEARCH_BACKENDS),
@@ -537,6 +576,14 @@ export const idSchema = isObject<IdPayload>({
 });
 
 export const chatTabsSetStateSchema = chatTabStateValidator;
+
+export const chatFeedbackSchema = isObject<ChatFeedbackPayload>({
+  conversationId: isOptionalString('conversationId'),
+  vote: isStringOneOf('vote', ['up', 'down'] as const),
+  assistantText: allOf(isNonEmptyString('assistantText'), isStringMaxLength('assistantText', 20_000)),
+  provider: isOptional(isStringOneOf('provider', PROVIDERS)),
+  model: isOptional(isNonEmptyString('model')),
+});
 
 export const apiKeySetSchema: Validator<ApiKeySetPayload> = (input: unknown) => {
   const base = isObject<ApiKeySetPayload>({
@@ -699,6 +746,60 @@ export const actionIdSchema = isObject<{ planId: string }>({
   planId: isNonEmptyString('planId'),
 });
 
+export const executorsSetModeSchema = isObject<ExecutorsSetModePayload>({
+  mode: isStringOneOf('mode', ['off', 'shadow', 'live'] as const),
+});
+
+export const executorsUpsertSpecSchema = isObject<ExecutorsUpsertSpecPayload>({
+  id: isOptional(isNonEmptyString('id')),
+  name: isNonEmptyString('name'),
+  enabled: isBoolean('enabled'),
+  priority: isNumberAtLeast('priority', 1),
+  matcher: (input: unknown) => {
+    if (!isPlainObject(input)) return fail(`'matcher' must be an object, got ${describeValue(input)}`);
+    return ok(input as Record<string, unknown>);
+  },
+  steps: (input: unknown) => {
+    if (!Array.isArray(input)) return fail(`'steps' must be an array, got ${describeValue(input)}`);
+    const out: Array<{ toolName: string; inputTemplate: Record<string, unknown> }> = [];
+    for (let i = 0; i < input.length; i += 1) {
+      const step = input[i];
+      if (!isPlainObject(step)) return fail(`'steps[${i}]' must be an object`);
+      const toolName = (step as any).toolName;
+      const inputTemplate = (step as any).inputTemplate;
+      if (typeof toolName !== 'string' || !toolName.trim()) return fail(`'steps[${i}].toolName' must be a non-empty string`);
+      if (!isPlainObject(inputTemplate)) return fail(`'steps[${i}].inputTemplate' must be an object`);
+      out.push({ toolName: toolName.trim(), inputTemplate: inputTemplate as Record<string, unknown> });
+    }
+    return ok(out);
+  },
+  postProcess: isOptional((input: unknown) => {
+    if (input === undefined) return ok(undefined);
+    if (!isPlainObject(input)) return fail(`'postProcess' must be an object, got ${describeValue(input)}`);
+    const summarize = (input as any).summarizeWithLlm;
+    const maxTokens = (input as any).maxTokens;
+    if (summarize !== undefined && typeof summarize !== 'boolean') return fail(`'postProcess.summarizeWithLlm' must be boolean`);
+    if (maxTokens !== undefined && (typeof maxTokens !== 'number' || !Number.isFinite(maxTokens) || maxTokens <= 0)) {
+      return fail(`'postProcess.maxTokens' must be a positive number`);
+    }
+    return ok(input as { summarizeWithLlm?: boolean; maxTokens?: number });
+  }),
+});
+
+export const executorsSetSpecEnabledSchema = isObject<ExecutorsSetSpecEnabledPayload>({
+  id: isNonEmptyString('id'),
+  enabled: isBoolean('enabled'),
+});
+
+export const executorsDeleteSpecSchema = isObject<ExecutorsDeleteSpecPayload>({
+  id: isNonEmptyString('id'),
+});
+
+export const executorsBuildNowSchema = isObject<ExecutorsBuildNowPayload>({
+  force: isOptional(isBoolean('force')),
+  keys: isOptional(isArrayOf('keys', isNonEmptyString('key'))),
+});
+
 export interface DashboardDismissRulePayload {
   ruleId: string;
 }
@@ -840,6 +941,7 @@ export const ipcSchemas = {
   [IPC.CHAT_GET_TITLE]: idSchema,
   [IPC.CHAT_TABS_GET_STATE]: noPayload,
   [IPC.CHAT_TABS_SET_STATE]: chatTabsSetStateSchema,
+  [IPC.CHAT_FEEDBACK]: chatFeedbackSchema,
   [IPC.API_KEY_GET]: noPayload,
   [IPC.API_KEY_SET]: apiKeySetSchema,
   [IPC.HAS_COMPLETED_SETUP]: noPayload,
@@ -894,6 +996,12 @@ export const ipcSchemas = {
   [IPC.ACTION_UNDO_PLAN]: actionIdSchema,
   [IPC.ACTION_GET_PLAN]: actionIdSchema,
   [IPC.ACTION_GET_ITEMS]: actionIdSchema,
+  [IPC.EXECUTORS_GET_OVERVIEW]: noPayload,
+  [IPC.EXECUTORS_SET_MODE]: executorsSetModeSchema,
+  [IPC.EXECUTORS_UPSERT_SPEC]: executorsUpsertSpecSchema,
+  [IPC.EXECUTORS_SET_SPEC_ENABLED]: executorsSetSpecEnabledSchema,
+  [IPC.EXECUTORS_DELETE_SPEC]: executorsDeleteSpecSchema,
+  [IPC.EXECUTORS_BUILD_NOW]: executorsBuildNowSchema,
   [IPC.DASHBOARD_GET]: noPayload,
   [IPC.DASHBOARD_DISMISS_RULE]: dashboardDismissRuleSchema,
   [IPC.DASHBOARD_DISMISS_ALERT]: dashboardDismissAlertSchema,

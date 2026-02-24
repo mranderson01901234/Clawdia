@@ -278,6 +278,31 @@ export async function executeDeepResearch(
     const evidence = await Promise.all(searchPromises);
     log.info(`[DeepResearch] All searches complete in ${(performance.now() - startTime).toFixed(0)}ms`);
 
+    // ---- PHASE 2.5: GAP DETECTION (comparison/ranking queries only) ----
+    let gapFollowUps: GatheredEvidence[] = [];
+    if (depth !== 'quick' && COMPARISON_TOPIC_RE.test(topic)) {
+      emitProgress(emitter ?? null, {
+        phase: 'searching',
+        message: 'Checking for gaps in coverage...',
+        anglesTotal: angles.length,
+        anglesComplete: angles.length,
+        elapsedMs: performance.now() - startTime,
+      });
+
+      gapFollowUps = await detectGapsAndFollowUp(synthesizerClient, topic, evidence, 3);
+      if (gapFollowUps.length > 0) {
+        evidence.push(...gapFollowUps);
+        emitProgress(emitter ?? null, {
+          phase: 'searching',
+          message: `Found ${gapFollowUps.length} gap(s), executed follow-up searches`,
+          anglesTotal: angles.length + gapFollowUps.length,
+          anglesComplete: angles.length + gapFollowUps.length,
+          elapsedMs: performance.now() - startTime,
+        });
+        log.info(`[DeepResearch] Gap detection added ${gapFollowUps.length} follow-up evidence bundles`);
+      }
+    }
+
     // ---- PHASE 3: READ PAGES (optional, parallel) ----
     if (shouldReadPages) {
       emitProgress(emitter ?? null, {
@@ -339,6 +364,11 @@ export async function executeDeepResearch(
         label: `Searched: ${a.searchQuery}`,
         durationMs: undefined,
       })),
+      ...gapFollowUps.map(g => ({
+        toolName: 'browser_search',
+        label: `Gap follow-up: ${g.question.slice(0, 60)}`,
+        durationMs: undefined,
+      })),
       ...evidence
         .filter(e => e.pageContent)
         .flatMap(e => e.searchResults
@@ -362,7 +392,8 @@ export async function executeDeepResearch(
     }
 
     // Return formatted result for the main LLM to use
-    const stats = `\n\n---\n_Research stats: ${angles.length} angles, ${evidence.filter(e => e.searchResults.length > 0).length} with results, ${evidence.filter(e => e.pageContent).length} pages read, ${(totalMs / 1000).toFixed(1)}s total, planner: ${plannerModelId}, synthesizer: ${synthesizerModelId}_`;
+    const gapStat = gapFollowUps.length > 0 ? `, ${gapFollowUps.length} gap follow-ups` : '';
+    const stats = `\n\n---\n_Research stats: ${angles.length} angles${gapStat}, ${evidence.filter(e => e.searchResults.length > 0).length} with results, ${evidence.filter(e => e.pageContent).length} pages read, ${(totalMs / 1000).toFixed(1)}s total, planner: ${plannerModelId}, synthesizer: ${synthesizerModelId}_`;
     return synthesis + stats;
   } catch (err: any) {
     const totalMs = performance.now() - startTime;
@@ -455,6 +486,113 @@ async function searchAngle(angle: ResearchAngle): Promise<GatheredEvidence> {
       searchResults: [],
       source: 'error',
     };
+  }
+}
+
+// ============================================================================
+// PHASE 2.5: GAP DETECTION
+// ============================================================================
+
+/** Regex to detect comparison/ranking topics that benefit from gap detection. */
+const COMPARISON_TOPIC_RE = /\b(best|compare|comparis|vs\.?|versus|ranking|ranked|top\s+\d|which\s+.*(should|better|recommend)|leaderboard|benchmark)\b/i;
+
+/**
+ * Build a compact summary of entities/products found across all evidence.
+ * Returns a deduplicated bullet list of titles and snippet-extracted names.
+ */
+function summarizeFoundEntities(evidence: GatheredEvidence[]): string {
+  const entities = new Set<string>();
+  for (const ev of evidence) {
+    for (const r of ev.searchResults) {
+      if (r.title) entities.add(r.title);
+      // Extract capitalized proper nouns from snippets (model names, product names)
+      const matches = (r.snippet || '').match(/[A-Z][a-zA-Z0-9]*(?:\s+\d+(?:\.\d+)?)?/g);
+      if (matches) {
+        for (const m of matches) {
+          if (m.length > 2) entities.add(m);
+        }
+      }
+    }
+  }
+  // Cap at ~80 entities to keep prompt compact
+  return Array.from(entities).slice(0, 80).map(e => `- ${e}`).join('\n');
+}
+
+/**
+ * Build the gap detection system prompt.
+ * Exported for testability.
+ */
+export function buildGapDetectionPrompt(): string {
+  return `You are a research quality auditor. Given search results for a research topic, identify GAPS — important entities, products, models, or data points that should appear but are missing.
+
+RULES:
+1. Look at the search results holistically — what major players/entities are NOT represented?
+2. Generate 1-3 targeted follow-up search queries to fill specific gaps
+3. Each query should target ONE specific entity or data point, not broad categories
+4. Only suggest follow-ups for entities that are clearly important to the topic
+5. If the results already have good coverage, return an empty followUps array
+6. Prioritize: major products/models > pricing data > benchmark scores > opinions
+
+OUTPUT FORMAT (return ONLY valid JSON, no markdown fences):
+{"followUps":[{"query":"specific entity benchmark 2026","reason":"Entity X mentioned in results but not directly searched"}]}`;
+}
+
+/**
+ * Phase 2.5: Detect gaps in gathered evidence and execute follow-up searches.
+ *
+ * Uses the synthesizer-tier model (NOT Haiku) to analyze gathered snippets
+ * and identify important entities/products that were missed by Haiku's planning.
+ */
+async function detectGapsAndFollowUp(
+  client: LLMClient,
+  topic: string,
+  evidence: GatheredEvidence[],
+  maxFollowUps: number,
+): Promise<GatheredEvidence[]> {
+  const foundEntities = summarizeFoundEntities(evidence);
+
+  const messages: Message[] = [
+    {
+      id: randomUUID(),
+      role: 'user',
+      content: `Research topic: "${topic}"\nCurrent date: ${getResearchDateContext()}\n\nEntities/products found so far:\n${foundEntities}\n\nWhat major entities are MISSING? Generate 1-${maxFollowUps} follow-up search queries to fill gaps.\nReturn ONLY JSON: {"followUps":[{"query":"...","reason":"..."}]}`,
+      createdAt: new Date().toISOString(),
+    },
+  ];
+
+  try {
+    const response = await client.chat(messages, [], buildGapDetectionPrompt(), undefined, { maxTokens: 1024 });
+    const text = response.content
+      .filter((b: any) => b.type === 'text')
+      .map((b: any) => b.text)
+      .join('');
+
+    const jsonStr = text.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
+    const parsed = JSON.parse(jsonStr);
+
+    if (!parsed.followUps || !Array.isArray(parsed.followUps) || parsed.followUps.length === 0) {
+      log.info('[DeepResearch] Gap detection: no gaps found, coverage looks good');
+      return [];
+    }
+
+    const followUps = parsed.followUps.slice(0, maxFollowUps);
+    log.info(`[DeepResearch] Gap detection found ${followUps.length} gap(s): ${followUps.map((f: any) => f.query).join(', ')}`);
+
+    // Execute follow-up searches in parallel
+    const followUpPromises = followUps.map(async (fu: any, i: number) => {
+      const angle: ResearchAngle = {
+        id: `gap${i + 1}`,
+        question: fu.reason || fu.query,
+        searchQuery: String(fu.query),
+        priority: 'high',
+      };
+      return searchAngle(angle);
+    });
+
+    return Promise.all(followUpPromises);
+  } catch (err: any) {
+    log.warn(`[DeepResearch] Gap detection failed (non-fatal): ${err?.message}`);
+    return [];
   }
 }
 

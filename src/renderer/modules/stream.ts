@@ -1,7 +1,7 @@
 import { hideArcade } from '../arcade/menu';
 import { renderMarkdown } from './markdown';
+import { attachAssistantFeedback } from './message-feedback';
 import { cleanupPulseLines, isActivityPulseActive } from './activity-pulse';
-import { onStreamStart, onStreamEnd } from './tool-activity';
 import {
   appState,
   AUTO_SCROLL_BOTTOM_THRESHOLD_PX,
@@ -43,9 +43,9 @@ export function setStreaming(streaming: boolean): void {
   elements.cancelBtn.classList.toggle('hidden', !streaming);
   elements.promptEl.disabled = streaming;
   if (streaming) {
-    onStreamStart();
-  } else {
-    onStreamEnd();
+    // Keep the user's message and start of assistant reply in view.
+    // Users can still opt into auto-follow by scrolling to the bottom.
+    appState.shouldAutoFollowOutput = false;
   }
 }
 
@@ -102,7 +102,6 @@ function ensureThinkingEl(): void {
     appState.thinkingTextEl.className = 'thinking-text';
     appState.thinkingEl.appendChild(appState.thinkingTextEl);
 
-    appState.thinkingVisible = false;
     appState.thinkingVisible = false;
     appState.currentThought = '';
 
@@ -269,9 +268,12 @@ function stripHiddenXml(text: string): string {
 
 /** How many chars of fullStreamBuffer we already emitted as visible text. */
 let streamVisibleEmitted = 0;
+/** Visible stream text rendered so far (after XML filtering). */
+let streamRenderedText = '';
 
 function resetStreamFilter(): void {
   streamVisibleEmitted = 0;
+  streamRenderedText = '';
 }
 
 function resetStreamOutput(): void {
@@ -339,14 +341,11 @@ function flushPendingStreamText(): void {
   if (!appState.streamingContainer) {
     startAssistantMessage();
   }
-  if (!appState.currentTextChunk) {
-    appState.currentTextChunk = document.createElement('span');
-    appState.currentTextChunk.className = 'text-chunk';
-    appState.streamingContainer!.appendChild(appState.currentTextChunk);
-  }
   const batch = appState.pendingStreamTextChunks.join('');
   appState.pendingStreamTextChunks = [];
-  appState.currentTextChunk.appendChild(document.createTextNode(batch));
+  streamRenderedText += batch;
+  const rendered = renderMarkdown(streamRenderedText, true);
+  appState.streamingContainer!.innerHTML = '<div class="markdown-content">' + rendered + '</div>';
   // Scroll AFTER the DOM update so scrollHeight reflects the new content
   scrollToBottom(false);
 }
@@ -394,37 +393,35 @@ function finalizeAssistantMessage(fullText: string): void {
   flushPendingStreamText();
   cleanupPulseLines();
   
-  appState.streamingContainer.classList.remove('streaming');
   const target = appState.streamingContainer;
+  if (!target) {
+    appState.pendingStreamTextChunks = [];
+    appState.fullStreamBuffer = '';
+    resetStreamFilter();
+    return;
+  }
+  target.classList.remove('streaming');
   
   // Capture auto-follow intent BEFORE clearing streamingContainer so
   // the scroll after markdown render honours the user's position.
   const shouldFollow = appState.shouldAutoFollowOutput;
 
-  // Smooth markdown transition: Fade out raw text, render markdown, fade in
-  // This avoids the jarring transition from plain text to styled markdown.
-  target.classList.add('fading-to-markdown');
-  
-  window.setTimeout(() => {
-    const rendered = renderMarkdown(finalText);
-    target.innerHTML = '<div class="markdown-content">' + rendered + '</div>';
-    target.classList.remove('fading-to-markdown');
-    target.classList.add('markdown-ready');
-    
-    // Scroll AFTER the markdown render which may change the container height
-    // significantly (code blocks, lists, tables, etc.).
-    if (shouldFollow) {
-      scrollToBottom(true);
-    }
-  }, 50);
+  // Streaming now renders markdown incrementally, so finalize in-place without
+  // a plain-text -> markdown swap that causes visible jumping.
+  const rendered = renderMarkdown(finalText);
+  target.innerHTML = '<div class="markdown-content">' + rendered + '</div>';
+  attachAssistantFeedback(target, finalText);
+  target.classList.add('markdown-ready');
+  if (shouldFollow) {
+    scrollToBottom(true);
+  }
 
   appState.currentTextChunk = null;
   appState.streamingContainer = null;
   appState.pendingStreamTextChunks = [];
   appState.fullStreamBuffer = '';
   resetStreamFilter();
-  // Scroll now for the "Rendering response..." placeholder, and again
-  // after the real markdown lands (in the setTimeout above).
+  // Keep auto-follow smooth when final content lands.
   scrollToBottom(false);
 }
 

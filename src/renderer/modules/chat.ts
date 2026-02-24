@@ -108,24 +108,23 @@ function initSourceListeners(): void {
     }
   });
 
-  // When the stream ends, attach accumulated sources to the last assistant message
+  // When the stream ends, attach accumulated sources to the last assistant message.
+  // Render immediately — no RAF deferral. finalizeAssistantMessage() has already
+  // completed synchronously before this handler runs, so the DOM is ready.
   window.api.onStreamEnd(() => {
     if (pendingSources.length === 0) return;
 
     const sources = [...pendingSources];
     pendingSources = [];
 
-    // Defer so that stream.ts finalizeAssistantMessage() completes first
-    requestAnimationFrame(() => {
-      const assistantMessages = elements.outputEl.querySelectorAll('.assistant-content');
-      const lastAssistant = assistantMessages.length > 0
-        ? (assistantMessages[assistantMessages.length - 1] as HTMLElement)
-        : null;
+    const assistantMessages = elements.outputEl.querySelectorAll('.assistant-content');
+    const lastAssistant = assistantMessages.length > 0
+      ? (assistantMessages[assistantMessages.length - 1] as HTMLElement)
+      : null;
 
-      if (lastAssistant) {
-        renderSourcesSection(lastAssistant, sources);
-      }
-    });
+    if (lastAssistant) {
+      renderSourcesSection(lastAssistant, sources);
+    }
   });
 
   // Clear pending sources when conversation resets

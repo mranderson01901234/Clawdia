@@ -40,10 +40,55 @@ function getProviderKeyPlaceholder(provider: LLMProvider): string {
   return provider === 'gemini' ? 'AIza...' : 'sk-ant-...';
 }
 
+const MASKED_KEY_DISPLAY = '••••••••';
+
+function isMaskedKeyDisplay(value: string): boolean {
+  return value.trim() === MASKED_KEY_DISPLAY;
+}
+
+function applySearchKeyMasksFromSettings(settings: any): void {
+  const keyPairs: Array<[HTMLInputElement, string]> = [
+    [elements.serperKeyInput, 'serper_api_key'],
+    [elements.braveKeyInput, 'brave_api_key'],
+    [elements.serpapiKeyInput, 'serpapi_api_key'],
+    [elements.bingKeyInput, 'bing_api_key'],
+  ];
+
+  for (const [input, key] of keyPairs) {
+    const masked = String(settings?.[key] || '').trim();
+    if (masked) {
+      input.value = MASKED_KEY_DISPLAY;
+      input.dataset.masked = 'true';
+    } else {
+      input.value = '';
+      input.dataset.masked = '';
+    }
+  }
+}
+
+function bindSearchKeyInputBehavior(): void {
+  const inputs = [
+    elements.serperKeyInput,
+    elements.braveKeyInput,
+    elements.serpapiKeyInput,
+    elements.bingKeyInput,
+  ];
+
+  for (const input of inputs) {
+    input.addEventListener('focus', () => {
+      if (input.dataset.masked === 'true' || isMaskedKeyDisplay(input.value)) {
+        input.value = '';
+        input.dataset.masked = '';
+      }
+    });
+  }
+}
+
 export function initSettings(): void {
   initAccountsUI();
   initAmbientSettingsUI();
   initTelegramSettingsUI();
+  bindSearchKeyInputBehavior();
 
   elements.changeApiKeyBtn.addEventListener('click', () => {
     elements.changeApiKeyForm.classList.remove('hidden');
@@ -119,17 +164,19 @@ export function initSettings(): void {
   elements.saveSettingsBtn.addEventListener('click', async () => {
     const keyPairs: [HTMLInputElement, string][] = [
       [elements.serperKeyInput, 'serper_api_key'],
+      [elements.braveKeyInput, 'brave_api_key'],
       [elements.serpapiKeyInput, 'serpapi_api_key'],
       [elements.bingKeyInput, 'bing_api_key'],
     ];
     for (const [input, storeKey] of keyPairs) {
       const val = input.value.trim();
-      if (val) {
+      if (val && !isMaskedKeyDisplay(val)) {
         await window.api.setSetting(storeKey, val);
-        input.value = '';
       }
     }
     await window.api.setSetting('search_backend', elements.searchBackendSelect.value);
+    const refreshed = await window.api.getSettings();
+    applySearchKeyMasksFromSettings(refreshed);
     await saveAmbientSettings();
     document.dispatchEvent(new CustomEvent('clawdia:switch-view', { detail: 'chat' }));
   });
@@ -335,6 +382,7 @@ export async function loadSettingsView(): Promise<void> {
     syncProviderUi(selectedProvider);
     elements.settingsApiKeyMasked.textContent = resolveMaskedProviderKey(settings) || 'Not configured';
     elements.searchBackendSelect.value = settings.search_backend || 'serper';
+    applySearchKeyMasksFromSettings(settings);
     const providerModels = getProviderModels(selectedProvider);
     const configuredModel = settings.selected_model as string | undefined;
     const initialModel = providerModels.some((m) => m.id === configuredModel)

@@ -33,6 +33,7 @@ vi.mock('../logger', () => ({
 
 function makeMockClient() {
     return {
+        getModel: vi.fn(() => 'claude-sonnet-4-6'),
         complete: vi.fn(async (messages: any[], options: any) => ({
             text: 'Haiku summary: filtered to 2 AI articles',
             usage: { inputTokens: 100, outputTokens: 50, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },

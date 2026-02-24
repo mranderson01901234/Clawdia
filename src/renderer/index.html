@@ -43,6 +43,16 @@
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
           </svg>
         </button>
+        <button id="nav-executors" class="sidebar-nav-btn" title="Executors" data-view="executors">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"
+            stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="5" width="6" height="6" rx="1.2" />
+            <rect x="15" y="5" width="6" height="6" rx="1.2" />
+            <rect x="9" y="13" width="6" height="6" rx="1.2" />
+            <path d="M9 8h6" />
+            <path d="M12 11v2" />
+          </svg>
+        </button>
         <div class="sidebar-nav-spacer"></div>
         <button id="nav-telegram" class="sidebar-nav-btn sidebar-nav-telegram hidden" title="Telegram Chat" data-view="telegram">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="none">
@@ -224,6 +234,15 @@
             </div>
           </div>
 
+          <div id="executors-view" class="view-panel hidden">
+            <div class="view-panel-inner">
+              <div class="view-panel-header">
+                <h2 class="view-panel-title">Executors</h2>
+              </div>
+              <div id="executors-body" class="executors-view-body"></div>
+            </div>
+          </div>
+
           <div id="task-view" class="task-view hidden">
             <div class="tv-container">
               <div class="tv-header">
@@ -363,6 +382,7 @@
               <label for="search-backend-select">Preferred Backend</label>
               <select id="search-backend-select">
                 <option value="serper">Serper (recommended)</option>
+                <option value="brave">Brave Search</option>
                 <option value="serpapi">SerpAPI</option>
                 <option value="bing">Bing</option>
                 <option value="playwright">Browser only (no API)</option>
@@ -383,6 +403,22 @@
                 <span class="free-hint">free</span>
               </div>
               <input type="password" id="serper-key" placeholder="Serper API key">
+            </div>
+
+            <div class="form-group">
+              <div class="api-key-label-row">
+                <label for="brave-key">Brave API Key</label>
+                <button class="get-key-btn" type="button" data-url="https://brave.com/search/api/" title="Get API key">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                    <polyline points="15 3 21 3 21 9"></polyline>
+                    <line x1="10" y1="14" x2="21" y2="3"></line>
+                  </svg>
+                </button>
+                <span class="free-hint">api</span>
+              </div>
+              <input type="password" id="brave-key" placeholder="Brave API key">
             </div>
 
             <div class="form-group">

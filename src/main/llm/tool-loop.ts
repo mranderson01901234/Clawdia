@@ -17,7 +17,7 @@ import {
   ToolTimingEvent,
   TaskEvidenceSummaryEvent,
 } from '../../shared/types';
-import type { SourceReference, SearchSourcesEvent } from '../../shared/types';
+import type { SourceReference, SearchSourcesEvent, ToolCall as SharedToolCall } from '../../shared/types';
 import { IPC, IPC_EVENTS } from '../../shared/ipc-channels';
 import { getStaticPrompt, getDynamicPrompt, buildStrategyHintBlock } from './system-prompt';
 import { getModelLabel, getModelConfig, getModelLimits, getModelProvider, type ModelLimits } from '../../shared/models';
@@ -50,13 +50,6 @@ import {
   extractPostChat,
   StreamInterceptorState,
 } from './stream-interceptor';
-import {
-  type SearchEntry,
-  SEARCH_TOOL_NAMES,
-  normalizeTokens,
-  makeSearchSignature,
-  isDuplicateSearch,
-} from './search-dedup';
 import {
   appendUniqueResponsePart,
   cleanUserFacingResponse,
@@ -263,7 +256,6 @@ interface LlmLoopState {
   totalInputTokensThisRun: number;
   noPromptCacheMode: boolean;
   browserDegradedHintInjected: boolean;
-  searchHistory: SearchEntry[];
   finalResponseParts: string[];
   llmStatsByIteration: IterationLlmStats[];
   allToolNamesUsed: string[];
@@ -458,6 +450,20 @@ export class ToolLoop {
       ctrl.abort();
     }
     this.activeTools.clear();
+  }
+
+  /** Return the activity log mapped to the persistable ToolCall shape. */
+  getToolCallSummary(): SharedToolCall[] {
+    return this.activityLog
+      .filter(e => e.status !== 'skipped')
+      .map(e => ({
+        id: e.id,
+        name: e.name,
+        input: e.input,
+        status: e.status === 'running' ? 'pending' as const
+          : e.status === 'warning' ? 'success' as const
+          : e.status as 'success' | 'error' | 'pending',
+      }));
   }
 
   private startHeartbeat(): void {
@@ -749,7 +755,6 @@ export class ToolLoop {
       totalInputTokensThisRun: 0,
       noPromptCacheMode: false,
       browserDegradedHintInjected: false,
-      searchHistory: [],
       finalResponseParts: [],
       llmStatsByIteration: [],
       allToolNamesUsed: [],
@@ -881,7 +886,9 @@ export class ToolLoop {
     const { enriched, cacheKey } = s;
 
     // STRATEGY HINT — inject into dynamic prompt for score >= 0.5
-    if (enriched.strategy.score >= 0.5 && enriched.strategy.archetype !== 'unknown') {
+    // Search archetypes always run fresh — no cached strategy hints.
+    const isSearchArchetype = enriched.strategy.archetype === 'web-search' || enriched.strategy.archetype === 'news-lookup';
+    if (enriched.strategy.score >= 0.5 && enriched.strategy.archetype !== 'unknown' && !isSearchArchetype) {
       const hint = enriched.strategy.systemHint;
       const cachedHint = strategyCache.getHint(cacheKey);
       const hintBlock = buildStrategyHintBlock(hint + (cachedHint ? '\n' + cachedHint : ''));
@@ -1430,7 +1437,7 @@ export class ToolLoop {
       return null; // continue
     }
 
-    if (s.enriched.intent === 'tools' && tools.length > 0 && s.toolExposureTier < 2 && !s.singlePassPageRead && !s.noPromptCacheMode) {
+    if (s.enriched.intent === 'tools' && tools.length > 0 && s.toolExposureTier < 2 && !s.singlePassPageRead && !s.noPromptCacheMode && s.toolCallCount === 0) {
       s.toolExposureTier = (s.toolExposureTier + 1) as 0 | 1 | 2;
       log.warn(`[ToolExposure] Escalating tier to ${s.toolExposureTier} after no tool calls`);
       s.messages.push(makeMessage(
@@ -1479,7 +1486,11 @@ export class ToolLoop {
     const finalText = dedupeFinalResponseText(s.finalResponseParts.join('\n').trim());
     this.emitToolActivitySummary(finalText);
     const totalMs = performance.now() - totalStart; log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${s.toolCallCount}`); perfLog("tool-loop", "total-wall-time", totalMs, { iterations: iteration + 1, toolCalls: s.toolCallCount });
-    strategyCache.record(s.cacheKey, s.allToolNamesUsed, iteration + 1, totalMs, true, finalText);
+    // Search archetypes always run fresh — don't cache their strategies.
+    const arch = s.enriched.strategy.archetype;
+    if (arch !== 'web-search' && arch !== 'news-lookup') {
+      strategyCache.record(s.cacheKey, s.allToolNamesUsed, iteration + 1, totalMs, true, finalText);
+    }
     this.emitToolLoopComplete(s.toolCallCount, totalMs, s.toolFailures);
     return finalText;
   }
@@ -1499,9 +1510,24 @@ export class ToolLoop {
     this.writeQueue = Promise.resolve();
 
     // Guard: ensure assistant message always has non-empty content.
-    const assistantContent = response.content && response.content.length > 0
+    let assistantContent = response.content && response.content.length > 0
       ? response.content
       : [{ type: 'text', text: '[Processing...]' }];
+
+    // Strip pre-tool narration text when deep_research is called.
+    // The LLM often generates "Let me research that..." before the tool_use block,
+    // and seeing that text in history on the next iteration causes it to produce
+    // confused meta-commentary ("I apologize for the confusion — I actually did call...").
+    // NOTE: Anthropic API rejects empty text blocks, so we remove them entirely
+    // rather than blanking them. At least one content block (the tool_use) must remain.
+    const hasDeepResearchCall = toolCalls.some(tc => tc.name === 'deep_research');
+    if (hasDeepResearchCall && Array.isArray(assistantContent)) {
+      const withoutNarration = assistantContent.filter((block: any) => block.type !== 'text');
+      if (withoutNarration.length > 0) {
+        assistantContent = withoutNarration;
+      }
+    }
+
     s.messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
 
     const toolResults: Array<{
@@ -1539,22 +1565,7 @@ export class ToolLoop {
           continue;
         }
       }
-      if (SEARCH_TOOL_NAMES.has(toolCall.name)) {
-        const query = String(toolCall.input?.query || '');
-        if (query && isDuplicateSearch(toolCall.name, query, s.searchHistory)) {
-          execTasks.push({ toolCall, skip: 'You already searched for something very similar. Use your previous results.' });
-          continue;
-        }
-        if (query) {
-          const tokens = normalizeTokens(query);
-          s.searchHistory.push({
-            toolName: toolCall.name,
-            tokens,
-            signature: makeSearchSignature(tokens),
-            raw: query,
-          });
-        }
-      }
+      // Search dedup removed — all search tool calls run fresh.
       if (toolCall.name === 'create_document') {
         this.documentProgressEnabled = true;
         this.emitDocProgress({
@@ -1789,6 +1800,16 @@ export class ToolLoop {
     } else {
       log.warn('[SANITIZE] No tool results to push — adding placeholder');
       s.messages.push(makeMessage('user', '[All tool results were empty]'));
+    }
+
+    // After deep_research returns, nudge the LLM to present findings directly
+    // without meta-commentary about having called the tool.
+    const hadDeepResearch = toolCalls.some(tc => tc.name === 'deep_research');
+    if (hadDeepResearch) {
+      s.messages.push(makeMessage(
+        'user',
+        '[SYSTEM: The deep_research tool returned comprehensive findings above. Present the findings directly to the user — do NOT apologize, do NOT comment on the research process, do NOT say "I called deep_research". Just deliver the answer naturally as if you already knew it.]'
+      ));
     }
 
     // Inject error recovery nudge after tool results so the LLM sees it

@@ -114,4 +114,85 @@ describe('GeminiClient', () => {
     const secondSchema = secondConfig.tools[0].functionDeclarations[0].parameters;
     expect(JSON.stringify(secondSchema).length).toBeLessThanOrEqual(JSON.stringify(firstSchema).length);
   });
+
+  it('compacts tool descriptions after first prompt frame reuse', async () => {
+    generateContentStreamMock.mockResolvedValue({
+      stream: makeAsyncStream([{ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }]),
+      response: Promise.resolve({
+        candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
+      }),
+    });
+
+    const client = new GeminiClient('test-key', 'gemini-2.5-flash');
+    await client.chat(MSGS, TOOLS, 'system');
+    await client.chat(MSGS, TOOLS, 'system');
+
+    const firstCfg = getGenerativeModelMock.mock.calls[0][0];
+    const secondCfg = getGenerativeModelMock.mock.calls[1][0];
+    const firstDesc = String(firstCfg.tools[0].functionDeclarations[0].description || '');
+    const secondDesc = String(secondCfg.tools[0].functionDeclarations[0].description || '');
+    expect(secondDesc.length).toBeLessThanOrEqual(firstDesc.length);
+  });
+
+  it('keeps only the most recent tool-result image in Gemini context', async () => {
+    generateContentStreamMock.mockResolvedValue({
+      stream: makeAsyncStream([{ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }]),
+      response: Promise.resolve({
+        candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
+      }),
+    });
+
+    const messages: Message[] = [
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: JSON.stringify([{ type: 'tool_use', id: 't1', name: 'browser_screenshot', input: {} }]),
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'u1',
+        role: 'user',
+        content: JSON.stringify([{
+          type: 'tool_result',
+          tool_use_id: 't1',
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'AAAA' } },
+            { type: 'text', text: 'older image' },
+          ],
+        }]),
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'a2',
+        role: 'assistant',
+        content: JSON.stringify([{ type: 'tool_use', id: 't2', name: 'browser_screenshot', input: {} }]),
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        content: JSON.stringify([{
+          type: 'tool_result',
+          tool_use_id: 't2',
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'BBBB' } },
+            { type: 'text', text: 'latest image' },
+          ],
+        }]),
+        createdAt: new Date().toISOString(),
+      },
+    ];
+
+    const client = new GeminiClient('test-key', 'gemini-2.5-flash');
+    await client.chat(messages, TOOLS, 'system');
+
+    const req = generateContentStreamMock.mock.calls[0][0];
+    const inlineDataCount = (req.contents || [])
+      .flatMap((c: any) => c.parts || [])
+      .filter((p: any) => p && p.inlineData)
+      .length;
+    expect(inlineDataCount).toBe(1);
+  });
 });

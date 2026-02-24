@@ -5,6 +5,7 @@ import { store } from '../store';
 import { RateLimiter } from '../rate-limiter';
 import { usageTracker } from '../usage-tracker';
 import { createLogger } from '../logger';
+import { isFreshnessSensitive, appendYearIfMissing } from './freshness';
 
 const log = createLogger('search');
 
@@ -12,6 +13,7 @@ export interface SearchResult {
   title: string;
   url: string;
   snippet: string;
+  date?: string;
 }
 
 export interface SearchResponse {
@@ -23,6 +25,53 @@ export interface ConsensusResult extends SearchResponse {
   consensus?: string;
   confidence: 'high' | 'medium' | 'low';
   secondaryResults?: SearchResult[];
+}
+
+// isFreshnessSensitive and appendYearIfMissing imported from ./freshness
+
+function parseDateToTimestamp(value?: string): number {
+  if (!value) return 0;
+  const raw = String(value).trim().toLowerCase();
+  if (!raw) return 0;
+
+  const now = Date.now();
+  const relative = raw.match(/^(\d+)\s+(minute|minutes|hour|hours|day|days|week|weeks|month|months)\s+ago$/);
+  if (relative) {
+    const amount = Number(relative[1]);
+    const unit = relative[2];
+    const minuteMs = 60_000;
+    const hourMs = 60 * minuteMs;
+    const dayMs = 24 * hourMs;
+    const delta =
+      unit.startsWith('minute') ? amount * minuteMs :
+      unit.startsWith('hour') ? amount * hourMs :
+      unit.startsWith('day') ? amount * dayMs :
+      unit.startsWith('week') ? amount * 7 * dayMs :
+      amount * 30 * dayMs;
+    return now - delta;
+  }
+
+  if (raw === 'today') return now;
+  if (raw === 'yesterday') return now - 24 * 60 * 60_000;
+
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function sortNewestFirst<T extends { date?: string }>(items: T[]): T[] {
+  return [...items].sort((a, b) => parseDateToTimestamp(b.date) - parseDateToTimestamp(a.date));
+}
+
+function dedupeSearchResults(results: SearchResult[]): SearchResult[] {
+  const seen = new Set<string>();
+  const deduped: SearchResult[] = [];
+  for (const result of results) {
+    const key = (result.url || `${result.title}|${result.snippet}`).toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(result);
+  }
+  return deduped;
 }
 
 const searchLimiter = RateLimiter.getInstance('search', {
@@ -46,6 +95,7 @@ async function rateLimitedSearchFetch(
 async function searchSerper(query: string): Promise<SearchResponse> {
   const apiKey = store.get('serper_api_key') as string;
   if (!apiKey) throw new Error('No Serper API key configured');
+  const freshnessSensitive = isFreshnessSensitive(query);
 
   const response = await rateLimitedSearchFetch('https://google.serper.dev/search', {
     method: 'POST',
@@ -53,7 +103,11 @@ async function searchSerper(query: string): Promise<SearchResponse> {
       'X-API-KEY': apiKey,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ q: query, num: 8 }),
+    body: JSON.stringify({
+      q: query,
+      num: freshnessSensitive ? 12 : 8,
+      ...(freshnessSensitive ? { tbs: 'qdr:d' } : {}),
+    }),
   });
 
   if (!response.ok) throw new Error(`Serper API error: ${response.status}`);
@@ -79,11 +133,13 @@ async function searchSerper(query: string): Promise<SearchResponse> {
   }
 
   if (data.organic) {
-    for (const item of data.organic.slice(0, 6)) {
+    const limit = freshnessSensitive ? 10 : 6;
+    for (const item of data.organic.slice(0, limit)) {
       results.push({
         title: item.title || '',
         url: item.link || '',
         snippet: item.snippet || '',
+        date: item.date || item.datePublished || undefined,
       });
     }
   }
@@ -100,18 +156,79 @@ async function searchSerper(query: string): Promise<SearchResponse> {
   return { results, source: 'serper' };
 }
 
+// --- Brave Search API ---
+
+async function searchBrave(query: string): Promise<SearchResponse> {
+  const apiKey = store.get('brave_api_key') as string;
+  if (!apiKey) throw new Error('No Brave API key configured');
+  const freshnessSensitive = isFreshnessSensitive(query);
+
+  const params = new URLSearchParams({
+    q: query,
+    count: freshnessSensitive ? '12' : '8',
+  });
+  if (freshnessSensitive) params.set('freshness', 'pd');
+
+  let response = await rateLimitedSearchFetch(
+    `https://api.search.brave.com/res/v1/web/search?${params}`,
+    {
+      headers: {
+        'X-Subscription-Token': apiKey,
+        Accept: 'application/json',
+      },
+    }
+  );
+
+  // If this account/tier does not accept freshness param, retry without it.
+  if (!response.ok && freshnessSensitive && (response.status === 400 || response.status === 422)) {
+    const fallbackParams = new URLSearchParams({
+      q: query,
+      count: '12',
+    });
+    response = await rateLimitedSearchFetch(
+      `https://api.search.brave.com/res/v1/web/search?${fallbackParams}`,
+      {
+        headers: {
+          'X-Subscription-Token': apiKey,
+          Accept: 'application/json',
+        },
+      }
+    );
+  }
+
+  if (!response.ok) throw new Error(`Brave API error: ${response.status}`);
+
+  const data = await response.json();
+  const results: SearchResult[] = [];
+  const webResults = Array.isArray(data?.web?.results) ? data.web.results : [];
+
+  const limit = freshnessSensitive ? 10 : 6;
+  for (const item of webResults.slice(0, limit)) {
+    results.push({
+      title: item?.title || '',
+      url: item?.url || '',
+      snippet: item?.description || '',
+      date: item?.page_age || item?.age || undefined,
+    });
+  }
+
+  return { results, source: 'brave' };
+}
+
 // --- SerpAPI (Fallback) ---
 
 async function searchSerpApi(query: string): Promise<SearchResponse> {
   const apiKey = store.get('serpapi_api_key') as string;
   if (!apiKey) throw new Error('No SerpAPI key configured');
+  const freshnessSensitive = isFreshnessSensitive(query);
 
   const params = new URLSearchParams({
     q: query,
     api_key: apiKey,
     engine: 'google',
-    num: '8',
+    num: freshnessSensitive ? '12' : '8',
   });
+  if (freshnessSensitive) params.set('tbs', 'qdr:d');
 
   const response = await rateLimitedSearchFetch(`https://serpapi.com/search.json?${params}`);
   if (!response.ok) throw new Error(`SerpAPI error: ${response.status}`);
@@ -128,11 +245,13 @@ async function searchSerpApi(query: string): Promise<SearchResponse> {
   }
 
   if (data.organic_results) {
-    for (const item of data.organic_results.slice(0, 6)) {
+    const limit = freshnessSensitive ? 10 : 6;
+    for (const item of data.organic_results.slice(0, limit)) {
       results.push({
         title: item.title || '',
         url: item.link || '',
         snippet: item.snippet || '',
+        date: item.date || item.published || item.source?.date || undefined,
       });
     }
   }
@@ -145,12 +264,17 @@ async function searchSerpApi(query: string): Promise<SearchResponse> {
 async function searchBing(query: string): Promise<SearchResponse> {
   const apiKey = store.get('bing_api_key') as string;
   if (!apiKey) throw new Error('No Bing API key configured');
+  const freshnessSensitive = isFreshnessSensitive(query);
 
   const params = new URLSearchParams({
     q: query,
-    count: '8',
+    count: freshnessSensitive ? '12' : '8',
     responseFilter: 'Webpages',
   });
+  if (freshnessSensitive) {
+    params.set('freshness', 'Day');
+    params.set('sortBy', 'Date');
+  }
 
   const response = await rateLimitedSearchFetch(
     `https://api.bing.microsoft.com/v7.0/search?${params}`,
@@ -163,11 +287,13 @@ async function searchBing(query: string): Promise<SearchResponse> {
   const results: SearchResult[] = [];
 
   if (data.webPages?.value) {
-    for (const item of data.webPages.value.slice(0, 6)) {
+    const limit = freshnessSensitive ? 10 : 6;
+    for (const item of data.webPages.value.slice(0, limit)) {
       results.push({
         title: item.name || '',
         url: item.url || '',
         snippet: item.snippet || '',
+        date: item.datePublished || item.dateLastCrawled || undefined,
       });
     }
   }
@@ -191,99 +317,139 @@ async function searchPlaywright(query: string): Promise<SearchResponse> {
   return { results, source: 'playwright' };
 }
 
-// --- Search result cache (5-minute TTL) ---
-
-const CACHE_TTL_MS = 5 * 60 * 1000;
-const searchCache = new Map<string, { result: ConsensusResult; timestamp: number }>();
-
-function getCachedSearch(query: string): ConsensusResult | null {
-  const key = query.toLowerCase().trim();
-  const entry = searchCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.timestamp > CACHE_TTL_MS) {
-    searchCache.delete(key);
-    return null;
-  }
-  return entry.result;
-}
-
-function setCachedSearch(query: string, result: ConsensusResult): void {
-  const key = query.toLowerCase().trim();
-  searchCache.set(key, { result, timestamp: Date.now() });
-  // Evict old entries to prevent unbounded growth
-  if (searchCache.size > 100) {
-    const oldest = searchCache.keys().next().value;
-    if (oldest) searchCache.delete(oldest);
-  }
-}
-
 // --- Main search with fallback chain ---
 
 const BACKENDS = [
   { name: 'serper', fn: searchSerper },
+  { name: 'brave', fn: searchBrave },
   { name: 'serpapi', fn: searchSerpApi },
   { name: 'bing', fn: searchBing },
   { name: 'playwright', fn: searchPlaywright },
 ];
 
-export async function search(query: string): Promise<ConsensusResult> {
-  // Check cache first
-  const cached = getCachedSearch(query);
-  if (cached) {
-    log.debug(`Cache hit for "${query}"`);
-    return cached;
+function backendConfigured(name: string): boolean {
+  switch (name) {
+    case 'serper':
+      return Boolean(store.get('serper_api_key'));
+    case 'serpapi':
+      return Boolean(store.get('serpapi_api_key'));
+    case 'brave':
+      return Boolean(store.get('brave_api_key'));
+    case 'bing':
+      return Boolean(store.get('bing_api_key'));
+    case 'playwright':
+      return Boolean(playwrightSearchFn);
+    default:
+      return false;
   }
+}
+
+function orderedConfiguredBackends(preferred: string): typeof BACKENDS {
+  const configured = BACKENDS.filter((b) => backendConfigured(b.name));
+  if (configured.length === 0) return [];
+
+  // If preferred backend is configured, honor it first.
+  if (backendConfigured(preferred)) {
+    return [
+      ...configured.filter((b) => b.name === preferred),
+      ...configured.filter((b) => b.name !== preferred),
+    ];
+  }
+
+  // No preferred backend configured: prioritize Playwright so search still works
+  // without external API keys.
+  const playwrightFirst = configured.filter((b) => b.name === 'playwright');
+  return [
+    ...playwrightFirst,
+    ...configured.filter((b) => b.name !== 'playwright'),
+  ];
+}
+
+export async function search(rawQuery: string): Promise<ConsensusResult> {
+  // Append current year to multi-word temporal queries that don't already contain one.
+  // This nudges backends to prefer recently-indexed pages.
+  const query = appendYearIfMissing(rawQuery);
+
+  const freshnessSensitive = isFreshnessSensitive(query);
 
   const preferred = (store.get('search_backend') as string) || 'serper';
 
   // Pick a secondary backend to race against the primary
   const backendPairs: Record<string, string> = {
     serper: 'serpapi',
+    brave: 'bing',
     serpapi: 'serper',
     bing: 'serper',
     playwright: 'serper',
   };
 
-  const primaryBackend = BACKENDS.find((b) => b.name === preferred);
+  const availableBackends = orderedConfiguredBackends(preferred);
+  const primaryBackend = availableBackends[0];
   const secondaryName = backendPairs[preferred] || 'serpapi';
-  const secondaryBackend = BACKENDS.find((b) => b.name === secondaryName);
+  const secondaryBackend =
+    availableBackends.find((b) => b.name === secondaryName) ||
+    availableBackends.find((b) => b.name !== primaryBackend?.name);
 
   if (!primaryBackend) {
-    return { ...(await searchSequential(query)), confidence: 'low' };
+    // No configured API/search backends available. Return an empty result set
+    // instead of surfacing internal key/configuration errors to the model.
+    const result: ConsensusResult = { results: [], source: 'none', confidence: 'low' };
+    return result;
   }
+
+  const newsPromise = freshnessSensitive ? searchNews(query) : Promise.resolve([]);
 
   // Fire both in parallel
   const results = await Promise.allSettled([
     primaryBackend.fn(query),
     secondaryBackend ? secondaryBackend.fn(query) : Promise.reject(new Error('no secondary')),
+    newsPromise,
   ]);
 
   const primary = results[0].status === 'fulfilled' ? results[0].value : null;
   const secondary = results[1].status === 'fulfilled' ? results[1].value : null;
+  const news = results[2].status === 'fulfilled' ? results[2].value : [];
+
+  const normalizedNews: SearchResult[] = news.map((n) => ({
+    title: n.title || '',
+    url: n.url || '',
+    snippet: n.snippet || '',
+    date: n.date || undefined,
+  }));
 
   if (!primary) {
-    const result: ConsensusResult = { ...(await searchSequential(query)), confidence: 'low' };
-    setCachedSearch(query, result);
+    const fallback = await searchSequential(query);
+    const mergedFallback = freshnessSensitive
+      ? sortNewestFirst(dedupeSearchResults([...normalizedNews, ...fallback.results])).slice(0, 12)
+      : fallback.results;
+    const result: ConsensusResult = { ...fallback, results: mergedFallback, confidence: 'low' };
     return result;
   }
 
   if (!secondary) {
-    const result: ConsensusResult = { ...primary, confidence: 'medium' };
-    setCachedSearch(query, result);
+    const mergedPrimary = freshnessSensitive
+      ? sortNewestFirst(dedupeSearchResults([...normalizedNews, ...primary.results])).slice(0, 12)
+      : primary.results;
+    const result: ConsensusResult = { ...primary, results: mergedPrimary, confidence: 'medium' };
     return result;
   }
 
   // Both succeeded — check for consensus
-  const consensus = findConsensus(primary.results, secondary.results);
+  const primaryResults = freshnessSensitive
+    ? sortNewestFirst(dedupeSearchResults([...normalizedNews, ...primary.results])).slice(0, 12)
+    : primary.results;
+  const secondaryResults = freshnessSensitive
+    ? sortNewestFirst(dedupeSearchResults([...normalizedNews, ...secondary.results])).slice(0, 12)
+    : secondary.results;
+  const consensus = findConsensus(primaryResults, secondaryResults);
 
   const result: ConsensusResult = {
-    results: primary.results,
-    secondaryResults: secondary.results,
+    results: primaryResults,
+    secondaryResults: secondaryResults,
     source: `${primary.source}+${secondary.source}`,
     consensus: consensus.answer,
     confidence: consensus.confidence,
   };
-  setCachedSearch(query, result);
   return result;
 }
 
@@ -291,10 +457,10 @@ export async function search(query: string): Promise<ConsensusResult> {
 async function searchSequential(query: string): Promise<SearchResponse> {
   const errors: string[] = [];
   const preferred = (store.get('search_backend') as string) || 'serper';
-  const orderedBackends = [
-    ...BACKENDS.filter((b) => b.name === preferred),
-    ...BACKENDS.filter((b) => b.name !== preferred),
-  ];
+  const orderedBackends = orderedConfiguredBackends(preferred);
+  if (orderedBackends.length === 0) {
+    return { results: [], source: 'none' };
+  }
 
   for (const backend of orderedBackends) {
     try {
@@ -305,10 +471,8 @@ async function searchSequential(query: string): Promise<SearchResponse> {
     }
   }
 
-  return {
-    results: [{ title: 'Search failed', url: '', snippet: `All backends failed: ${errors.join('; ')}` }],
-    source: 'none',
-  };
+  log.warn(`Search backends failed for "${query}": ${errors.join('; ')}`);
+  return { results: [], source: 'none' };
 }
 
 // --- Consensus detection ---
@@ -319,110 +483,12 @@ interface ConsensusCheck {
 }
 
 function findConsensus(
-  primaryResults: SearchResult[],
-  secondaryResults: SearchResult[]
+  _primaryResults: SearchResult[],
+  _secondaryResults: SearchResult[]
 ): ConsensusCheck {
-  const primarySnippets = primaryResults.map((r) => r.snippet).filter(Boolean);
-  const secondarySnippets = secondaryResults.map((r) => r.snippet).filter(Boolean);
-
-  if (primarySnippets.length === 0) {
-    return { answer: undefined, confidence: 'low' };
-  }
-
-  // Strategy 1: Matching numbers/prices across both result sets
-  const primaryNumbers = extractNumbers(primarySnippets.join(' '));
-  const secondaryNumbers = extractNumbers(secondarySnippets.join(' '));
-
-  const matchingNumbers = primaryNumbers.filter((n) =>
-    secondaryNumbers.some((m) => m === n)
-  );
-
-  if (matchingNumbers.length > 0) {
-    const contextSnippet = primarySnippets.find((s) => s.includes(matchingNumbers[0]));
-    return { answer: contextSnippet || matchingNumbers[0], confidence: 'high' };
-  }
-
-  // Strategy 2: Matching key facts (dates, names, short declarative sentences)
-  const primaryFacts = extractKeyFacts(primarySnippets);
-  const secondaryFacts = extractKeyFacts(secondarySnippets);
-
-  const matchingFacts = primaryFacts.filter((f) =>
-    secondaryFacts.some((sf) => factsSimilar(f, sf))
-  );
-
-  if (matchingFacts.length > 0) {
-    return { answer: matchingFacts[0], confidence: 'high' };
-  }
-
-  // Strategy 3: High word overlap between top snippets
-  if (primarySnippets[0] && secondarySnippets[0]) {
-    const overlap = snippetOverlap(primarySnippets[0], secondarySnippets[0]);
-    if (overlap > 0.5) {
-      return { answer: primarySnippets[0], confidence: 'medium' };
-    }
-  }
-
+  // Consensus disabled — search results should be evaluated by the LLM,
+  // not pre-validated by snippet overlap heuristics.
   return { answer: undefined, confidence: 'low' };
-}
-
-// --- Helpers ---
-
-function extractNumbers(text: string): string[] {
-  const patterns = [
-    /\$[\d,]+(?:\.\d{2})?(?:\s*\/\s*(?:mo|month|year|yr))?/gi,
-    /\d+(?:\.\d+)?%/g,
-    /\b\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)\b/g,
-    /\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\w*\s+\d{1,2},?\s*\d{4}\b/gi,
-  ];
-
-  const found: string[] = [];
-  for (const pattern of patterns) {
-    const matches = text.match(pattern);
-    if (matches) found.push(...matches.map((m) => m.trim().toLowerCase()));
-  }
-  return [...new Set(found)];
-}
-
-function extractKeyFacts(snippets: string[]): string[] {
-  const facts: string[] = [];
-  for (const snippet of snippets) {
-    const sentences = snippet
-      .split(/[.!?]+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 10 && s.length < 150);
-    for (const sentence of sentences) {
-      if (sentence.match(/\b(?:is|are|was|were|costs?|opens?|closes?|starts?|launched?)\b/i)) {
-        facts.push(sentence.toLowerCase().trim());
-      }
-    }
-  }
-  return facts;
-}
-
-function factsSimilar(a: string, b: string): boolean {
-  const aWords = new Set(a.split(/\s+/).filter((w) => w.length > 3));
-  const bWords = new Set(b.split(/\s+/).filter((w) => w.length > 3));
-
-  let overlap = 0;
-  for (const word of aWords) {
-    if (bWords.has(word)) overlap++;
-  }
-
-  const base = Math.min(aWords.size, bWords.size);
-  return base > 0 && overlap / base >= 0.6;
-}
-
-function snippetOverlap(a: string, b: string): number {
-  const aWords = new Set(a.toLowerCase().split(/\s+/).filter((w) => w.length > 3));
-  const bWords = new Set(b.toLowerCase().split(/\s+/).filter((w) => w.length > 3));
-
-  let overlap = 0;
-  for (const word of aWords) {
-    if (bWords.has(word)) overlap++;
-  }
-
-  const base = Math.max(aWords.size, bWords.size);
-  return base > 0 ? overlap / base : 0;
 }
 
 // ============================================================================

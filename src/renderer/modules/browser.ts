@@ -623,7 +623,7 @@ function renderBrowserMenuConfirm(title: string, message: string, confirmLabel: 
 function openBrowserMenu(): void {
   renderBrowserMenuRoot();
   elements.browserMenuDropdown.classList.remove('hidden');
-  void window.api.browserSetBounds({ x: 0, y: 0, width: 1, height: 1 });
+  window.api.browserSetBounds({ x: 0, y: 0, width: 1, height: 1 }).catch(() => {});
   elements.browserHiddenQuote.classList.remove('hidden');
 }
 
@@ -1039,7 +1039,7 @@ export async function navigatePanelToUrl(url: string): Promise<void> {
 
 export function syncBrowserBounds(): void {
   if (elements.panelContainer.classList.contains('hidden')) {
-    void window.api.browserSetBounds({ x: -9999, y: -9999, width: 1, height: 1 });
+    window.api.browserSetBounds({ x: -9999, y: -9999, width: 1, height: 1 }).catch(() => {});
     return;
   }
 
@@ -1053,7 +1053,7 @@ export function syncBrowserBounds(): void {
     width: Math.max(1, Math.round(rect.width * dpr)),
     height: Math.max(1, Math.round(rect.height * dpr)),
   };
-  void window.api.browserSetBounds(bounds);
+  window.api.browserSetBounds(bounds).catch(() => {});
 }
 
 export function handleOutsideClick(target: Node): void {

@@ -8,6 +8,7 @@ import {
   captureBrowserViewScreenshot,
   navigate as managerNavigate,
   waitForLoad,
+  getActiveTabId,
 } from './manager';
 import { dismissPopups } from './popup-dismissal';
 import {
@@ -57,6 +58,29 @@ import {
 } from './actions';
 
 const toolsLog = createLogger('browser-tools');
+
+function normalizeVisualUrl(url: string): string {
+  try {
+    const parsed = new URL(withProtocol(url));
+    parsed.hash = '';
+    return parsed.toString().replace(/\/$/, '');
+  } catch {
+    return withProtocol(url).replace(/\/$/, '');
+  }
+}
+
+async function syncVisualUrl(targetUrl: string): Promise<void> {
+  const normalizedTarget = normalizeVisualUrl(targetUrl);
+  const tabs = listTabs();
+  const existing = tabs.find((tab) => tab.url && normalizeVisualUrl(tab.url) === normalizedTarget);
+  if (existing) {
+    if (!existing.active && existing.id !== getActiveTabId()) {
+      await switchTab(existing.id);
+    }
+    return;
+  }
+  await managerNavigate(targetUrl);
+}
 
 export interface BrowserToolDefinition {
   name: string;
@@ -827,7 +851,7 @@ export function registerPlaywrightSearchFallback(): void {
     if (getOverridePage()) {
       await getOverridePage()!.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
     } else {
-      await managerNavigate(searchUrl);
+      await syncVisualUrl(searchUrl);
       await waitForLoad(3000);
     }
 
@@ -856,6 +880,86 @@ export function registerPlaywrightSearchFallback(): void {
   });
 }
 
+const RELEASE_SIGNAL_RE = /\b(release|released|launch|announced|changelog|version|update|rollout|beta|ga|rc)\b/i;
+const FRESHNESS_QUERY_RE =
+  /\b(latest|today|yesterday|this week|this month|just announced|breaking|new release|released|launch|launched|recent|current|up[-\s]?to[-\s]?date|live|right now|minute|minutes|hour|hours|now)\b/i;
+const FACT_SENTENCE_RE = /(?<=[.!?])\s+/;
+const VERSION_RE = /\b(?:version\s*)?v?\d+(?:\.\d+){1,3}(?:-[a-z0-9.]+)?\b/i;
+const DATE_RE = /\b(?:\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b/i;
+const PRICE_RE = /\$\s?\d[\d,]*(?:\.\d{1,2})?(?:\s*\/\s*(?:mo|month|year|yr))?/i;
+
+function parseRecencyTimestamp(value?: string): number {
+  if (!value) return 0;
+  const raw = String(value).trim().toLowerCase();
+  if (!raw) return 0;
+  const now = Date.now();
+  const rel = raw.match(/^(\d+)\s+(minute|minutes|hour|hours|day|days|week|weeks|month|months)\s+ago$/);
+  if (rel) {
+    const amount = Number(rel[1]);
+    const unit = rel[2];
+    const minuteMs = 60_000;
+    const hourMs = 60 * minuteMs;
+    const dayMs = 24 * hourMs;
+    const delta =
+      unit.startsWith('minute') ? amount * minuteMs :
+      unit.startsWith('hour') ? amount * hourMs :
+      unit.startsWith('day') ? amount * dayMs :
+      unit.startsWith('week') ? amount * 7 * dayMs :
+      amount * 30 * dayMs;
+    return now - delta;
+  }
+  if (raw === 'today') return now;
+  if (raw === 'yesterday') return now - 24 * 60 * 60_000;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function dedupeByUrlOrTitle(results: SearchResult[]): SearchResult[] {
+  const seen = new Set<string>();
+  const deduped: SearchResult[] = [];
+  for (const result of results) {
+    const key = (result.url || result.title || '').trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(result);
+  }
+  return deduped;
+}
+
+function extractHighSignalFacts(results: SearchResult[], maxFacts = 6): string[] {
+  const facts: string[] = [];
+  const seen = new Set<string>();
+
+  const pushFact = (text: string): void => {
+    const normalized = text.replace(/\s+/g, ' ').trim();
+    if (!normalized || normalized.length < 12 || normalized.length > 220) return;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    facts.push(normalized);
+  };
+
+  for (const result of results) {
+    if (result.date) {
+      pushFact(`${result.title}: ${result.date}`);
+    }
+
+    const snippet = (result.snippet || '').replace(/\s+/g, ' ').trim();
+    if (!snippet) continue;
+    const sentences = snippet.split(FACT_SENTENCE_RE);
+    for (const sentence of sentences) {
+      const s = sentence.trim();
+      if (!s) continue;
+      if (VERSION_RE.test(s) || DATE_RE.test(s) || PRICE_RE.test(s)) {
+        pushFact(s);
+      }
+      if (facts.length >= maxFacts) return facts;
+    }
+  }
+
+  return facts;
+}
+
 async function toolSearch(query: string): Promise<string> {
   if (!query.trim()) return 'Missing query.';
 
@@ -863,36 +967,58 @@ async function toolSearch(query: string): Promise<string> {
   // Skip for isolated contexts (headless tasks) — they don't own the BrowserView.
   if (!getOverridePage()) {
     const serpUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
-    void managerNavigate(serpUrl).catch(() => {});
+    void syncVisualUrl(serpUrl).catch(() => {});
   }
 
   const response: ConsensusResult = await apiSearch(query);
 
   const primaryFiltered = response.results.filter((r) => r.title);
   const secondaryFiltered = (response.secondaryResults || []).filter((r) => r.title);
-  const filtered = primaryFiltered.length > 0 ? primaryFiltered : secondaryFiltered;
+  const freshnessSensitive = FRESHNESS_QUERY_RE.test(query);
+  const filteredBase = primaryFiltered.length > 0 ? primaryFiltered : secondaryFiltered;
+  const filtered = freshnessSensitive
+    ? dedupeByUrlOrTitle([...primaryFiltered, ...secondaryFiltered])
+      .sort((a, b) => parseRecencyTimestamp(b.date) - parseRecencyTimestamp(a.date))
+    : filteredBase;
 
   if (filtered.length === 0) {
     return `No results found for "${query}".`;
   }
 
+  const isReleaseQuery = RELEASE_SIGNAL_RE.test(query);
+  const maxResults = freshnessSensitive ? 10 : 8;
+  const snippetLimit = freshnessSensitive ? 600 : 460;
+  const keyFacts = extractHighSignalFacts(filtered, freshnessSensitive ? 12 : isReleaseQuery ? 8 : 5);
+
   let output = '';
 
-  // Lead with consensus answer if found
-  if (response.consensus && response.confidence === 'high') {
-    output += `[DIRECT ANSWER — high confidence, confirmed by ${response.source}]\n`;
-    output += `${response.consensus}\n\n`;
-    output += `You can respond with this answer directly. Only visit a page if the user needs more detail.\n\n`;
-  } else if (response.consensus && response.confidence === 'medium') {
-    output += `[LIKELY ANSWER — medium confidence]\n`;
-    output += `${response.consensus}\n\n`;
+  if (freshnessSensitive) {
+    output += `[FRESHNESS MODE]\n`;
+    output += `Prioritize newest dated sources first. Do not rely on stale projections.\n\n`;
+    const topDated = filtered.filter((r) => r.date).slice(0, 5);
+    if (topDated.length > 0) {
+      output += `Freshness audit (newest first):\n`;
+      for (const item of topDated) {
+        output += `- ${item.date} — ${item.title}\n`;
+      }
+      output += '\n';
+    }
+  }
+
+  if (keyFacts.length > 0) {
+    output += `Key facts:\n`;
+    for (const fact of keyFacts) {
+      output += `- ${fact}\n`;
+    }
+    output += '\n';
   }
 
   output += `"${query}" results (${response.source}):\n\n`;
-  for (const [index, result] of filtered.slice(0, 5).entries()) {
+  for (const [index, result] of filtered.slice(0, maxResults).entries()) {
     output += `${index + 1}. ${result.title}\n   ${result.url}\n`;
+    if (result.date) output += `   Date: ${result.date}\n`;
     if (result.snippet) {
-      const snippet = result.snippet.length > 150 ? result.snippet.slice(0, 150) + '...' : result.snippet;
+      const snippet = result.snippet.length > snippetLimit ? result.snippet.slice(0, snippetLimit) + '...' : result.snippet;
       output += `   ${snippet}\n`;
     }
     output += '\n';
@@ -1249,13 +1375,13 @@ async function getPageSnapshot(page: Page): Promise<string> {
       const main = document.querySelector('article, main, [role="main"]') || document.body;
       return (main?.textContent || '').trim().substring(0, 30_000);
     });
-    content = compressPageContent(rawText, { maxChars: 6_000 }).text;
+    content = compressPageContent(rawText, { maxChars: 12_000 }).text;
   } else {
     // Interactive pages: ARIA snapshot preserves roles/labels for element targeting
     try {
       const ariaSnapshot = await page.locator('body').ariaSnapshot({ timeout: 4000 });
       if (ariaSnapshot && ariaSnapshot.trim()) {
-        content = compressPageContent(ariaSnapshot, { maxChars: 6_000 }).text;
+        content = compressPageContent(ariaSnapshot, { maxChars: 12_000 }).text;
       }
     } catch {
       // Fallback to text extraction if ARIA snapshot is unavailable or timed out.
@@ -1266,7 +1392,7 @@ async function getPageSnapshot(page: Page): Promise<string> {
         const main = document.querySelector('article, main, [role="main"]') || document.body;
         return (main?.textContent || '').trim().substring(0, 30_000);
       });
-      content = compressPageContent(rawText, { maxChars: 6_000 }).text;
+      content = compressPageContent(rawText, { maxChars: 12_000 }).text;
     }
   }
 
@@ -1293,7 +1419,7 @@ async function toolNews(query: string): Promise<string> {
   // Fire-and-forget visual sync — skip for isolated contexts.
   if (!getOverridePage()) {
     const newsUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&tbm=nws`;
-    void managerNavigate(newsUrl).catch(() => {});
+    void syncVisualUrl(newsUrl).catch(() => {});
   }
 
   const results = await searchNews(query);
@@ -1319,7 +1445,7 @@ async function toolShopping(query: string): Promise<string> {
   // Fire-and-forget visual sync — skip for isolated contexts.
   if (!getOverridePage()) {
     const shopUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&tbm=shop`;
-    void managerNavigate(shopUrl).catch(() => {});
+    void syncVisualUrl(shopUrl).catch(() => {});
   }
 
   const results = await searchShopping(query);
@@ -1345,7 +1471,7 @@ async function toolPlaces(query: string): Promise<string> {
   // Fire-and-forget visual sync — skip for isolated contexts.
   if (!getOverridePage()) {
     const mapsUrl = `https://www.google.com/maps/search/${encodeURIComponent(query)}`;
-    void managerNavigate(mapsUrl).catch(() => {});
+    void syncVisualUrl(mapsUrl).catch(() => {});
   }
 
   const results = await searchPlaces(query);
@@ -1373,7 +1499,7 @@ async function toolImages(query: string): Promise<string> {
   // Fire-and-forget visual sync — skip for isolated contexts.
   if (!getOverridePage()) {
     const imgUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&tbm=isch`;
-    void managerNavigate(imgUrl).catch(() => {});
+    void syncVisualUrl(imgUrl).catch(() => {});
   }
 
   const results = await searchImages(query);

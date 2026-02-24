@@ -123,6 +123,7 @@ export function registerSettingsHandlers(deps: SettingsHandlerDeps): void {
     has_completed_setup: Boolean(store.get('hasCompletedSetup')),
     selected_model: getSelectedModel(),
     serper_api_key: store.get('serper_api_key') ? '••••••••' : '',
+    brave_api_key: store.get('brave_api_key') ? '••••••••' : '',
     serpapi_api_key: store.get('serpapi_api_key') ? '••••••••' : '',
     bing_api_key: store.get('bing_api_key') ? '••••••••' : '',
     search_backend: store.get('search_backend') || 'serper',
