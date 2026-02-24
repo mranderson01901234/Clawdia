@@ -106,34 +106,7 @@ const LOCAL_EXPANDED_TOOL_NAMES = new Set([
   'browser_images',
 ]);
 
-// These two sets are currently unused but document the design intent for
-// cross-class bridging.  They live here so a future Task-15 prune pass can
-// decide whether to keep or remove them.
-export const EXPANDED_LOCAL_FOR_BROWSER = new Set([
-  'shell_exec',
-  'file_read',
-  'file_edit',
-  'file_write',
-  'directory_tree',
-  'process_manager',
-  'memory_search',
-  'cache_read',
-  'cache_write',
-  'sequential_thinking',
-  ...Array.from(ALWAYS_INCLUDE_LOCAL),
-]);
 
-export const BROWSER_BRIDGE_TOOLS_FOR_LOCAL = new Set([
-  'browser_navigate',
-  'browser_read_page',
-  'browser_extract',
-  'browser_read_tabs',
-  'browser_tab',
-  'browser_search',
-  'browser_search_rich',
-  'browser_news',
-  'browser_images',
-]);
 
 // ---------------------------------------------------------------------------
 // Media-extract filter sets

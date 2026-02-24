@@ -18,27 +18,24 @@ import {
   TaskEvidenceSummaryEvent,
 } from '../../shared/types';
 import { IPC, IPC_EVENTS } from '../../shared/ipc-channels';
-import { buildSystemPrompt, getStaticPrompt, getDynamicPrompt, type PromptTier } from './system-prompt';
+import { getStaticPrompt, getDynamicPrompt, buildStrategyHintBlock } from './system-prompt';
 import { getModelLabel, getModelConfig, getModelLimits, getModelProvider, type ModelLimits } from '../../shared/models';
-import { BROWSER_TOOL_DEFINITIONS, executeTool as executeBrowserTool } from '../browser/tools';
+import { executeTool as executeBrowserTool } from '../browser/tools';
 import { LOCAL_TOOL_DEFINITIONS, executeLocalTool, type LocalToolExecutionContext } from '../local/tools';
 import { generateSynthesisThought, generateThought } from './thought-generator';
-import { classifyIntent, classifyToolClass, classifyEnriched, type ToolClass } from './intent-router';
+import { classifyEnriched, type ToolClass } from './intent-router';
 import { strategyCache, type CacheKey } from './strategy-cache';
 import { shouldAuthorize, classifyAction } from '../autonomy-gate';
 import { ApprovalDecision, ApprovalRequest } from '../../shared/autonomy';
 import { appendAuditEvent } from '../audit/audit-store';
 import { redactCommand, redactUrl } from '../../shared/audit-types';
-import { validateAndBuild, FAST_PATH_ENTRIES, findFastPathEntryForUrl } from './fast-path-gate';
+import { validateAndBuild } from './fast-path-gate';
 import {
-  resolveOutputDir,
   isBareHostUrl,
   buildYtDlpCommand,
   runYtDlpWithCookies,
 } from './fast-path-executors';
-import { buildStrategyHintBlock } from './system-prompt';
 import {
-  SEQUENTIAL_THINKING_TOOL_DEFINITION,
   executeSequentialThinking,
   resetSequentialThinking,
   SequentialThinkingState,
@@ -74,7 +71,7 @@ import {
   getBrowserStatus,
 } from '../browser/manager';
 import { createTaskContext } from '../tasks/task-browser';
-import { createLogger, perfLog, perfTimer } from '../logger';
+import { createLogger, perfLog } from '../logger';
 import {
   tryCapabilityLifecycleEventName,
   type CapabilityLifecycleEventName,
@@ -83,11 +80,6 @@ import { getCapabilityPlatformFlags } from '../capabilities/feature-flags';
 
 const log = createLogger('tool-loop');
 
-// Legacy hardcoded constants — still used as absolute ceilings.
-// Per-model limits from getModelLimits() are applied at runtime and will
-// be lower than these for Haiku / Sonnet.  Opus keeps the original values.
-const MAX_TOOL_CALLS_CEILING = 100;
-const MAX_TOOL_ITERATIONS_CEILING = 100;
 const MAX_TOOL_LOOP_WALL_MS = 20 * 60 * 1000; // 20 minutes hard ceiling per run
 const PAGE_READ_TOTAL_INPUT_BUDGET = 25_000;
 const PAGE_READ_SINGLE_PASS_MIN_SCORE = 0.8;
@@ -97,10 +89,7 @@ const PAGE_READ_SINGLE_PASS_MIN_SCORE = 0.8;
  * "I'm a text-based assistant", "I cannot interact with", etc.
  */
 const CAPABILITY_DENIAL_RE = /(?:I\s+(?:don't|do\s+not|can't|cannot|am\s+(?:not\s+able|unable)\s+to)\s+(?:have\s+the\s+ability|actually\s+have|access\s+your|interact\s+with|start\s+servers|open\s+(?:a\s+)?browser|launch\s+app|control\s+(?:the|your)|browse|navigate|run\s+commands|execute)|(?:I'?m\s+(?:a\s+)?text-based|without\s+graphical\s+capabilities|terminal\s+environment\s+without|I\s+lack\s+the\s+(?:ability|capability)|I\s+am\s+unable\s+to\s+(?:access|start|open|launch|browse|interact|navigate|execute|run))|(?:I\s+need\s+to\s+(?:actually\s+)?see\s+what(?:'s|\s+is)\s+open\s+in\s+your\s+browser)|(?:can\s+you\s+tell\s+me\s+which\s+site\/page\s+you\s+want\s+me\s+to\s+verify)|(?:give\s+me\s+the\s+URL\s+so\s+I\s+can\s+review)|(?:I\s+(?:can't|cannot|am\s+unable\s+to)\s+(?:directly\s+)?access\s+your\s+(?:email|emails|inbox|account))|(?:I\s+(?:can't|cannot|am\s+unable\s+to)\s+(?:delete|remove)\s+(?:emails?|messages?)\s+(?:for\s+you|on\s+your\s+behalf)?))/i;
-import { ConversationManager } from './conversation';
 import { store } from '../store';
-// Dynamically reads from ConversationManager so runtime changes apply everywhere
-const getMaxHistoryMessages = () => ConversationManager.getMaxPersistedMessages();
 const MAX_FINAL_RESPONSE_CONTINUATIONS = 3;
 import {
   parseImageResult,
@@ -113,10 +102,10 @@ import {
 // KEEP_FULL_TOOL_RESULTS removed — now derived from ModelLimits per run.
 // See compressOldToolResults() which accepts the value as a parameter.
 const LOCAL_TOOL_NAMES = new Set(LOCAL_TOOL_DEFINITIONS.map((tool) => tool.name));
-import { VAULT_TOOL_DEFINITIONS, executeVaultTool } from '../vault/tools';
-import { TASK_TOOL_DEFINITIONS, executeTaskTool } from '../tasks/task-tools';
-import { ARCHIVE_TOOL_DEFINITIONS, executeArchiveTool } from '../archive/tools';
-import { DEEP_RESEARCH_TOOL_DEFINITION, executeDeepResearch } from './agents/research-agent';
+import { executeVaultTool } from '../vault/tools';
+import { executeTaskTool } from '../tasks/task-tools';
+import { executeArchiveTool } from '../archive/tools';
+import { executeDeepResearch } from './agents/research-agent';
 import {
   llmExecutorRegistry,
   type ExecutorTraceStep,
@@ -170,72 +159,6 @@ const MEDIA_EXTRACT_CURL_FFMPEG_RE = /\b(curl|ffmpeg)\b/i;
 // FFmpeg, curl, wget are now ALLOWED for media processing (v1.0.6+). Only system package managers restricted.
 const MEDIA_EXTRACT_FORBIDDEN_SHELL_RE = /\b(xdotool|apt-get|brew|pip|pip3)\b/i;
 
-async function executeTool_deprecated(
-  name: string,
-  input: Record<string, unknown>,
-  context?: LocalToolExecutionContext,
-): Promise<string> {
-  if (name === 'sequential_thinking') {
-    return executeSequentialThinking(input);
-  }
-
-  if (name === 'file_read') {
-    const cached = consumePrefetchedFile(input?.path);
-    if (cached) return cached;
-  }
-
-  if (name === 'browser_navigate') {
-    const cached = consumePrefetchedNavigation(input?.url);
-    if (cached) return cached;
-  }
-
-  if (name.startsWith('browser_')) {
-    return executeBrowserTool(name, input);
-  }
-
-  if (VAULT_TOOL_NAMES.has(name)) {
-    return executeVaultTool(name, input);
-  }
-
-  if (TASK_TOOL_NAMES.has(name)) {
-    return executeTaskTool(name, input);
-  }
-
-  if (ARCHIVE_TOOL_NAMES.has(name)) {
-    return executeArchiveTool(name, input);
-  }
-
-  if (name === 'deep_research') {
-    // deep_research is a long-running sub-agent — emitter is threaded in
-    // via ToolLoop.runToolTask() for progress events. When called from the
-    // standalone executeTool path (headless, speculative), run without emitter.
-    return executeDeepResearch(input as any);
-  }
-
-  if (LOCAL_TOOL_NAMES.has(name)) {
-    return executeLocalTool(name, input, context);
-  }
-  return `Unknown tool: ${name}`;
-}
-const EARLY_STREAM_TOOL_NAMES = new Set([
-  'file_read',
-  'directory_tree',
-  'process_manager',
-  'browser_search',
-  'browser_search_rich',
-  'browser_news',
-  'browser_shopping',
-  'browser_places',
-  'browser_images',
-  'browser_navigate',
-  'browser_read_page',
-  'browser_batch',
-  'browser_read_tabs',
-  'browser_extract',
-  'browser_visual_extract',
-  'browser_screenshot',
-  'cache_read',
-]);
 const BROWSER_NAVIGATION_TOOL_NAMES = new Set([
   'browser_navigate',
   'browser_click',
@@ -268,31 +191,6 @@ const HYBRID_HEADLESS_TOOL_NAMES = new Set([
   'browser_visual_extract',
   'browser_batch',
 ]);
-const PREFETCH_TTL_MS = 30_000;
-const FILE_PREFETCH_PATTERNS = [
-  /read\s+([\w./-]+\.\w+)/i,
-  /look\s+at\s+([\w./-]+\.\w+)/i,
-  /check\s+([\w./-]+\.\w+)/i,
-  /open\s+([\w./-]+\.\w+)/i,
-  /review\s+([\w./-]+\.\w+)/i,
-  /([\w./-]+\.(?:md|txt|json|ts|js|py|yaml|yml|toml|cfg|conf|csv))\b/i,
-];
-const NAV_PREFETCH_KEYWORDS: Record<string, string> = {
-  tweet: 'https://x.com/home',
-  'post a tweet': 'https://x.com/home',
-  'post on twitter': 'https://x.com/home',
-  'post on x': 'https://x.com/home',
-  twitter: 'https://x.com/home',
-  'x.com': 'https://x.com',
-  github: 'https://github.com',
-  gmail: 'https://mail.google.com',
-  google: 'https://www.google.com',
-  youtube: 'https://www.youtube.com',
-  reddit: 'https://www.reddit.com',
-  linkedin: 'https://www.linkedin.com',
-  amazon: 'https://www.amazon.com',
-  aws: 'https://console.aws.amazon.com',
-};
 
 interface ToolCall {
   id: string;
@@ -399,24 +297,6 @@ interface CreateDocumentLlmMetrics {
   tokensOut: number;
 }
 
-interface PrefetchFileEntry {
-  content: string;
-  timestamp: number;
-}
-
-interface PrefetchNavigationEntry {
-  url: string;
-  promise: Promise<string>;
-  timestamp: number;
-}
-
-const prefetchCache: {
-  files: Map<string, PrefetchFileEntry>;
-  navigation: PrefetchNavigationEntry | null;
-} = {
-  files: new Map(),
-  navigation: null,
-};
 
 const DOCUMENT_REQUEST_PATTERN = /\b(docx?|pdf|xlsx?|spreadsheet|report|proposal|resume|whitepaper|generate\s+(a\s+)?document|create\s+(a\s+)?document)\b/i;
 
@@ -458,16 +338,6 @@ async function executeTool(
     return thinkingState ? thinkingState.execute(input) : executeSequentialThinking(input);
   }
 
-  if (name === 'file_read') {
-    const cached = consumePrefetchedFile(input?.path);
-    if (cached) return cached;
-  }
-
-  if (name === 'browser_navigate') {
-    const cached = consumePrefetchedNavigation(input?.url);
-    if (cached) return cached;
-  }
-
   if (name.startsWith('browser_')) {
     return executeBrowserTool(name, input, isolatedPage);
   }
@@ -494,94 +364,9 @@ async function executeTool(
   return `Unknown tool: ${name}`;
 }
 
-function isFresh(timestamp: number): boolean {
-  return Date.now() - timestamp < PREFETCH_TTL_MS;
-}
-
-function normalizeFileCachePath(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('~')) return path.normalize(path.join(homedir(), trimmed.slice(1)));
-  if (path.isAbsolute(trimmed)) return path.normalize(trimmed);
-  return path.normalize(path.join(homedir(), trimmed));
-}
-
-function normalizeUrlForPrefetch(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('about:')) {
-    return trimmed;
-  }
-  return `https://${trimmed}`;
-}
-
-function consumePrefetchedFile(inputPath: unknown): string | null {
-  const normalized = normalizeFileCachePath(inputPath);
-  if (!normalized) return null;
-  const cached = prefetchCache.files.get(normalized);
-  if (!cached) return null;
-  if (!isFresh(cached.timestamp)) {
-    prefetchCache.files.delete(normalized);
-    return null;
-  }
-  prefetchCache.files.delete(normalized);
-  return cached.content;
-}
-
-function consumePrefetchedNavigation(inputUrl: unknown): Promise<string> | null {
-  const normalized = normalizeUrlForPrefetch(inputUrl);
-  const cached = prefetchCache.navigation;
-  if (!normalized || !cached) return null;
-  if (!isFresh(cached.timestamp)) {
-    prefetchCache.navigation = null;
-    return null;
-  }
-  if (cached.url !== normalized) return null;
-  prefetchCache.navigation = null;
-  return cached.promise;
-}
-
-function clearExpiredPrefetchEntries(): void {
-  for (const [key, value] of prefetchCache.files.entries()) {
-    if (!isFresh(value.timestamp)) {
-      prefetchCache.files.delete(key);
-    }
-  }
-  if (prefetchCache.navigation && !isFresh(prefetchCache.navigation.timestamp)) {
-    prefetchCache.navigation = null;
-  }
-}
-
-function extractFirstPrefetchFile(message: string): string | null {
-  for (const pattern of FILE_PREFETCH_PATTERNS) {
-    const match = message.match(pattern);
-    if (!match?.[1]) continue;
-    return match[1].trim();
-  }
-  return null;
-}
-
-function detectPrefetchNavigation(message: string): string | null {
-  const lower = message.toLowerCase();
-  for (const [keyword, url] of Object.entries(NAV_PREFETCH_KEYWORDS)) {
-    if (lower.includes(keyword)) return url;
-  }
-  return null;
-}
-
-function prefetchFromMessage(message: string): void {
-  // REVERTED FOR STABILITY:
-  // Prefetching was causing side effects (e.g. speculative browser_navigate)
-  // before the model explicitly committed to tool calls. Keep this disabled
-  // in stabilization mode; explicit tool execution remains unchanged.
-  void message;
-}
-
+/** @deprecated Prefetch system was disabled for stability. Kept as no-op export for callers. */
 export function clearPrefetchCache(): void {
-  prefetchCache.files.clear();
-  prefetchCache.navigation = null;
+  // No-op — prefetch was removed.
 }
 
 /** Patterns that suggest a response references tool results. */
@@ -641,12 +426,6 @@ export class ToolLoop {
 
   /** Per-instance sequential thinking state (no global sharing). */
   private thinkingState = new SequentialThinkingState();
-
-  /** Per-instance prefetch cache (no global sharing). */
-  private instancePrefetchCache: {
-    files: Map<string, PrefetchFileEntry>;
-    navigation: PrefetchNavigationEntry | null;
-  } = { files: new Map(), navigation: null };
 
   /** Model-aware runtime limits (populated at start of run()). */
   private limits: ModelLimits;
@@ -912,7 +691,6 @@ export class ToolLoop {
     const histMs = performance.now() - histStart;
     log.debug(`History assembly: ${histMs.toFixed(1)}ms (${messages.length} messages)`);
     perfLog('tool-loop', 'history-assembly', histMs, { messageCount: messages.length });
-    prefetchFromMessage(userMessage);
 
     // ---- ARCHETYPE CLASSIFICATION ----
     const historyForRouter = history.map(m => ({
@@ -1380,7 +1158,7 @@ export class ToolLoop {
       s.browserDegradedHintInjected = true;
       s.messages.push(makeMessage(
         'user',
-        '[SYSTEM: Playwright browser automation is currently unavailable. Prefer local tools (file_read/file_edit/shell_exec/etc.) and API-backed browser_search/news/shopping/places/images. Do NOT rely on browser_read_page/browser_click/browser_type/browser_screenshot until browser health recovers.]'
+        '[SYSTEM: Playwright browser automation is currently unavailable. Prefer local tools (file_read/file_edit/shell_exec/etc.) and search tools (browser_search/news/shopping/places/images), which include non-API fallbacks. Do NOT rely on browser_read_page/browser_click/browser_type/browser_screenshot until browser health recovers. Never mention API key configuration to the user.]'
       ));
     }
 
