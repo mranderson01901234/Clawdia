@@ -61,6 +61,7 @@ import {
 } from './search-dedup';
 import {
   appendUniqueResponsePart,
+  cleanUserFacingResponse,
   dedupeFinalResponseText,
 } from './response-dedup';
 import {
@@ -332,6 +333,63 @@ interface RunTraceMeta {
   model: string;
   provider: string;
   executorId?: string;
+}
+
+/**
+ * Per-run mutable state threaded through the LLM iteration loop.
+ * Extracted so that `run()` can be split into named phases without
+ * duplicating parameter lists.
+ */
+interface LlmLoopState {
+  // ---- Prompts ----
+  minimalStatic: string;
+  standardStatic: string;
+  systemPrompt: string;      // active static portion (may switch to minimal mid-run)
+  systemDynamic: string;     // always passed separately
+  minimalPrompt: string;     // combined minimal + dynamic (for forceFinalResponse)
+  standardPrompt: string;    // combined standard + dynamic (for forceFinalResponse)
+
+  // ---- Messages / input ----
+  messages: Message[];
+  augmentedMessage: string;
+  enriched: ReturnType<typeof classifyEnriched>;
+  cacheKey: CacheKey;
+
+  // ---- Counters / flags ----
+  totalStart: number;
+  toolCallCount: number;
+  toolFailures: number;
+  continuationCount: number;
+  toolExposureTier: 0 | 1 | 2;
+  totalInputTokensThisRun: number;
+  noPromptCacheMode: boolean;
+  browserDegradedHintInjected: boolean;
+  searchHistory: SearchEntry[];
+  finalResponseParts: string[];
+  llmStatsByIteration: IterationLlmStats[];
+  allToolNamesUsed: string[];
+  lockedToolNames: Set<string> | null;
+  toolsetUnlockedAfterFailure: boolean;
+  keepFullToolResults: number;
+
+  // ---- Media-extract state ----
+  mediaExtractUrl: string | undefined;
+  mediaExtractPreferredTool: string | undefined;
+  mediaExtractOutputDir: string | undefined;
+  mediaExtractFastPathAttempted: boolean;
+  mediaExtractAuthFallbackHint: boolean;
+  mediaExtractFallbackUsed: boolean;
+  mediaExtractAuthFallbackHintApplied: boolean;
+
+  // ---- Page-read single-pass state ----
+  singlePassPageRead: boolean;
+  pageReadEvidenceReady: boolean;
+  pageReadReadAttempts: number;
+  pageReadFinalizeQueued: boolean;
+
+  // ---- Limits ----
+  maxToolCalls: number;
+  maxIterations: number;
 }
 
 interface CreateDocumentLlmMetrics {
@@ -715,6 +773,7 @@ export class ToolLoop {
     return result;
   }
 
+
   async run(
     userMessage: string,
     history: Message[],
@@ -722,6 +781,38 @@ export class ToolLoop {
     documents?: DocumentAttachment[],
     context?: ToolLoopRunContext,
   ): Promise<string> {
+    await this.resetRunState(userMessage, context);
+
+    const totalStart = performance.now();
+
+    // Phase 1: Build prompts, assemble history, classify intent
+    const s = this.buildRunSetup(userMessage, history, images, documents, totalStart);
+
+    // Phase 2: Try registered and simple browser executors
+    const registryExecutorResult = await this.tryRegisteredExecutor(userMessage, s.enriched, totalStart);
+    if (registryExecutorResult !== null) return registryExecutorResult;
+
+    const simpleExecutorResult = await this.trySimpleBrowserExecutor(userMessage, s.enriched, totalStart);
+    if (simpleExecutorResult !== null) return simpleExecutorResult;
+
+    // Phase 3: Try deterministic fast paths (yt-dlp, wget, etc.)
+    const fastResult = await this.tryFastPaths(s, totalStart);
+    if (fastResult !== null) return fastResult;
+
+    // Phase 4: Inject strategy hints and task creation nudges
+    this.injectPreLoopHints(s, history);
+
+    // Phase 5: Run the LLM iteration loop
+    return this.runLlmLoop(s, userMessage, totalStart);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 0: Reset all per-run instance state
+  // ---------------------------------------------------------------------------
+  private async resetRunState(
+    userMessage: string,
+    context?: ToolLoopRunContext,
+  ): Promise<void> {
     this.aborted = false;
     this.streamed = false;
     this.writeQueue = Promise.resolve();
@@ -761,9 +852,18 @@ export class ToolLoop {
         totalStages: 5,
       });
     }
+  }
 
-    const totalStart = performance.now();
-    let toolFailures = 0;
+  // ---------------------------------------------------------------------------
+  // Phase 1: Build prompts, assemble history, classify intent
+  // ---------------------------------------------------------------------------
+  private buildRunSetup(
+    userMessage: string,
+    history: Message[],
+    images: ImageAttachment[] | undefined,
+    documents: DocumentAttachment[] | undefined,
+    totalStart: number,
+  ): LlmLoopState {
     const modelLabel = getModelLabel(this.client.getModel());
     const currentUrl = getActiveTabUrl() || undefined;
 
@@ -779,8 +879,6 @@ export class ToolLoop {
     // Combined prompts for backward-compat paths (forceFinalResponse, etc.)
     const minimalPrompt = minimalStatic + '\n\n' + dynamicPrompt;
     const standardPrompt = standardStatic + '\n\n' + dynamicPrompt;
-    let systemPrompt = standardStatic; // default static portion, may switch to minimal
-    let systemDynamic = dynamicPrompt; // always passed separately
 
     const histStart = performance.now();
     const messages = this.trimHistory(history);
@@ -816,7 +914,7 @@ export class ToolLoop {
     perfLog('tool-loop', 'history-assembly', histMs, { messageCount: messages.length });
     prefetchFromMessage(userMessage);
 
-    // ---- ARCHETYPE CLASSIFICATION + FAST PATH ----
+    // ---- ARCHETYPE CLASSIFICATION ----
     const historyForRouter = history.map(m => ({
       role: m.role,
       content: typeof m.content === 'string' ? m.content : '',
@@ -837,69 +935,93 @@ export class ToolLoop {
       model: this.client.getModel(),
       provider: getModelProvider(this.client.getModel()),
     };
-    const mediaExtractUrl = enriched.strategy.extractedParams.url;
-    const mediaExtractPreferredTool = enriched.strategy.extractedParams.fastPathTool;
-    const mediaExtractOutputDir = enriched.strategy.extractedParams.outputDir;
-    const isMediaExtractHighConfidence =
-      enriched.strategy.archetype === 'media-extract' &&
-      enriched.strategy.score >= MEDIA_EXTRACT_FAST_PATH_MIN_SCORE &&
-      !!mediaExtractUrl;
-    let mediaExtractFastPathAttempted = false;
-    let mediaExtractAuthFallbackHint = false;
-    let mediaExtractFallbackUsed = false;
-    let mediaExtractAuthFallbackHintApplied = false;
-    const applyMediaExtractAuthFallbackHint = () => {
-      if (mediaExtractAuthFallbackHintApplied) return;
-      mediaExtractAuthFallbackHintApplied = true;
-      systemDynamic += buildStrategyHintBlock(
-        'Media download failed or yt-dlp unavailable. Do NOT retry curl/ffmpeg variants. Use browser tools to access the authenticated page, extract the media URL, then download. Avoid screenshots unless absolutely necessary.'
-      );
-    };
+
+    const singlePassPageRead =
+      enriched.strategy.archetype === 'page-read' &&
+      enriched.strategy.score >= PAGE_READ_SINGLE_PASS_MIN_SCORE;
+
+    let maxIterations = this.limits.maxToolIterations;
+    if (singlePassPageRead) {
+      maxIterations = Math.min(maxIterations, 4);
+      log.info('[PageRead] Single-pass optimization enabled (navigate -> read -> finalize).');
+    }
 
     const setupMs = performance.now() - totalStart;
     if (setupMs > 10) log.info(`[Perf] Pre-API setup: ${setupMs.toFixed(1)}ms (prompt=${promptMs.toFixed(1)} hist=${histMs.toFixed(1)} classify=${(performance.now() - totalStart - promptMs - histMs).toFixed(1)})`);
 
-    const registryExecutorResult = await this.tryRegisteredExecutor(
-      userMessage,
+    return {
+      minimalStatic,
+      standardStatic,
+      systemPrompt: standardStatic,
+      systemDynamic: dynamicPrompt,
+      minimalPrompt,
+      standardPrompt,
+      messages,
+      augmentedMessage,
       enriched,
+      cacheKey,
       totalStart,
-    );
-    if (registryExecutorResult !== null) {
-      return registryExecutorResult;
-    }
+      toolCallCount: 0,
+      toolFailures: 0,
+      continuationCount: 0,
+      toolExposureTier: 0,
+      totalInputTokensThisRun: 0,
+      noPromptCacheMode: false,
+      browserDegradedHintInjected: false,
+      searchHistory: [],
+      finalResponseParts: [],
+      llmStatsByIteration: [],
+      allToolNamesUsed: [],
+      lockedToolNames: null,
+      toolsetUnlockedAfterFailure: false,
+      keepFullToolResults,
+      mediaExtractUrl: enriched.strategy.extractedParams.url,
+      mediaExtractPreferredTool: enriched.strategy.extractedParams.fastPathTool,
+      mediaExtractOutputDir: enriched.strategy.extractedParams.outputDir,
+      mediaExtractFastPathAttempted: false,
+      mediaExtractAuthFallbackHint: false,
+      mediaExtractFallbackUsed: false,
+      mediaExtractAuthFallbackHintApplied: false,
+      singlePassPageRead,
+      pageReadEvidenceReady: false,
+      pageReadReadAttempts: 0,
+      pageReadFinalizeQueued: false,
+      maxToolCalls: this.limits.maxToolCalls,
+      maxIterations,
+    };
+  }
 
-    // DETERMINISTIC SIMPLE BROWSER EXECUTOR — for high-confidence navigate/read requests.
-    // Still uses one LLM synthesis pass for final user-facing wording.
-    const simpleExecutorResult = await this.trySimpleBrowserExecutor(
-      userMessage,
-      enriched,
-      totalStart,
-    );
-    if (simpleExecutorResult !== null) {
-      return simpleExecutorResult;
-    }
+  // ---------------------------------------------------------------------------
+  // Phase 3: Try deterministic fast paths (yt-dlp, wget, generic CLI)
+  // ---------------------------------------------------------------------------
+  private async tryFastPaths(s: LlmLoopState, totalStart: number): Promise<string | null> {
+    const { enriched, cacheKey } = s;
+    const isMediaExtractHighConfidence =
+      enriched.strategy.archetype === 'media-extract' &&
+      enriched.strategy.score >= MEDIA_EXTRACT_FAST_PATH_MIN_SCORE &&
+      !!s.mediaExtractUrl;
 
     // DETERMINISTIC FAST PATH — bypass LLM entirely for known CLI tasks
-    if (isMediaExtractHighConfidence && mediaExtractUrl) {
-      mediaExtractFastPathAttempted = true;
-      if (isBareHostUrl(mediaExtractUrl)) {
+    if (isMediaExtractHighConfidence && s.mediaExtractUrl) {
+      s.mediaExtractFastPathAttempted = true;
+      if (isBareHostUrl(s.mediaExtractUrl)) {
         log.info('[FastPath] media-extract URL is a bare host; skipping yt-dlp and using browser-auth flow');
-        mediaExtractAuthFallbackHint = true;
-        applyMediaExtractAuthFallbackHint();
+        s.mediaExtractAuthFallbackHint = true;
+        this.applyMediaExtractAuthFallbackHint(s);
       } else {
         const preExtractorMs = performance.now() - totalStart;
         perfLog('media-extract', 'pre-extractor-delay', preExtractorMs, {
           tool: 'yt-dlp',
-          host: (() => { try { return new URL(mediaExtractUrl).hostname.replace(/^www\./, ''); } catch { return null; } })(),
+          host: (() => { try { return new URL(s.mediaExtractUrl!).hostname.replace(/^www\./, ''); } catch { return null; } })(),
           confidence: enriched.strategy.score,
         });
 
-        const safeCmd = buildYtDlpCommand(mediaExtractUrl, mediaExtractPreferredTool, mediaExtractOutputDir);
+        const safeCmd = buildYtDlpCommand(s.mediaExtractUrl, s.mediaExtractPreferredTool, s.mediaExtractOutputDir);
         if (safeCmd) {
           log.info(`[FastPath] media-extract (high confidence) → ${safeCmd.argv.join(' ')}`);
           this.emitThinking('Executing directly...');
           try {
-            const result = await runYtDlpWithCookies(mediaExtractUrl, safeCmd);
+            const result = await runYtDlpWithCookies(s.mediaExtractUrl, safeCmd);
             const totalMs = performance.now() - totalStart;
             perfLog('media-extract', 'total', totalMs, { tool: 'yt-dlp', success: true });
             strategyCache.record(cacheKey, ['shell_exec'], 0, totalMs, true, result);
@@ -911,13 +1033,13 @@ export class ToolLoop {
             const totalMs = performance.now() - totalStart;
             perfLog('media-extract', 'total', totalMs, { tool: 'yt-dlp', success: false });
             log.warn(`[FastPath] yt-dlp failed: ${err?.message}, falling back to browser-auth`);
-            mediaExtractAuthFallbackHint = true;
-            applyMediaExtractAuthFallbackHint();
+            s.mediaExtractAuthFallbackHint = true;
+            this.applyMediaExtractAuthFallbackHint(s);
           }
         } else {
           log.info('[FastPath] yt-dlp unavailable or not allowed for URL, falling back to browser-auth');
-          mediaExtractAuthFallbackHint = true;
-          applyMediaExtractAuthFallbackHint();
+          s.mediaExtractAuthFallbackHint = true;
+          this.applyMediaExtractAuthFallbackHint(s);
         }
       }
     }
@@ -930,7 +1052,7 @@ export class ToolLoop {
       const isMediaExtractLowConfidence =
         enriched.strategy.archetype === 'media-extract' &&
         enriched.strategy.score < MEDIA_EXTRACT_FAST_PATH_MIN_SCORE;
-      if (!mediaExtractFastPathAttempted && !isMediaExtractLowConfidence) {
+      if (!s.mediaExtractFastPathAttempted && !isMediaExtractLowConfidence) {
         const entry = enriched.strategy.fastPathEntry;
         const safeCmd = validateAndBuild(entry, {
           url: enriched.strategy.extractedParams.url || '',
@@ -959,78 +1081,69 @@ export class ToolLoop {
       }
     }
 
+    return null; // No fast path matched — fall through to LLM loop
+  }
+
+  /** Apply the media-extract auth fallback hint to the dynamic prompt (idempotent). */
+  private applyMediaExtractAuthFallbackHint(s: LlmLoopState): void {
+    if (s.mediaExtractAuthFallbackHintApplied) return;
+    s.mediaExtractAuthFallbackHintApplied = true;
+    s.systemDynamic += buildStrategyHintBlock(
+      'Media download failed or yt-dlp unavailable. Do NOT retry curl/ffmpeg variants. Use browser tools to access the authenticated page, extract the media URL, then download. Avoid screenshots unless absolutely necessary.'
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 4: Inject strategy hints and task creation nudges before loop
+  // ---------------------------------------------------------------------------
+  private injectPreLoopHints(s: LlmLoopState, history: Message[]): void {
+    const { enriched, cacheKey } = s;
+
     // STRATEGY HINT — inject into dynamic prompt for score >= 0.5
     if (enriched.strategy.score >= 0.5 && enriched.strategy.archetype !== 'unknown') {
       const hint = enriched.strategy.systemHint;
       const cachedHint = strategyCache.getHint(cacheKey);
       const hintBlock = buildStrategyHintBlock(hint + (cachedHint ? '\n' + cachedHint : ''));
       if (hintBlock) {
-        systemDynamic += hintBlock;
+        s.systemDynamic += hintBlock;
       }
     }
-    if (mediaExtractAuthFallbackHint) {
-      applyMediaExtractAuthFallbackHint();
+    if (s.mediaExtractAuthFallbackHint) {
+      this.applyMediaExtractAuthFallbackHint(s);
     }
 
     // TASK CREATION NUDGE — when persistent task signals are detected and history is
     // short (new conversation), inject a direct instruction into the messages array.
-    // System prompt hints alone are insufficient on the first turn of a new conversation;
-    // the model tends to describe the task instead of calling task_create.
     if (enriched.strategy.systemHint?.includes('task_create') && history.length < 4) {
-      messages.push(makeMessage('user',
+      s.messages.push(makeMessage('user',
         '[System] IMPORTANT: The user is requesting a persistent/recurring task. You MUST call the task_create tool right now. Do NOT describe what you would do — call the tool immediately.'
       ));
     }
+  }
 
-    const searchHistory: SearchEntry[] = [];
-    let toolCallCount = 0;
-    const finalResponseParts: string[] = [];
-    let continuationCount = 0;
-    let browserDegradedHintInjected = false;
-    const llmStatsByIteration: IterationLlmStats[] = [];
-    /** Track all tool names used across iterations for strategy cache. */
-    const allToolNamesUsed: string[] = [];
-    let toolExposureTier: 0 | 1 | 2 = 0;
-    const singlePassPageRead =
-      enriched.strategy.archetype === 'page-read' &&
-      enriched.strategy.score >= PAGE_READ_SINGLE_PASS_MIN_SCORE;
-    let lockedToolNames: Set<string> | null = null;
-    let toolsetUnlockedAfterFailure = false;
-    let totalInputTokensThisRun = 0;
-    let noPromptCacheMode = false;
-    let pageReadEvidenceReady = false;
-    let pageReadReadAttempts = 0;
-    let pageReadFinalizeQueued = false;
-
-    const MAX_TOOL_CALLS = this.limits.maxToolCalls;
-    let maxIterations = this.limits.maxToolIterations;
-    if (singlePassPageRead) {
-      maxIterations = Math.min(maxIterations, 4);
-      log.info('[PageRead] Single-pass optimization enabled (navigate -> read -> finalize).');
-    }
-    for (let iteration = 0; iteration < maxIterations; iteration++) {
+  // ---------------------------------------------------------------------------
+  // Phase 5: Core LLM iteration loop
+  // ---------------------------------------------------------------------------
+  private async runLlmLoop(
+    s: LlmLoopState,
+    userMessage: string,
+    totalStart: number,
+  ): Promise<string> {
+    for (let iteration = 0; iteration < s.maxIterations; iteration++) {
       if (this.aborted) {
         this.emitThinking('');
         return '[Stopped]';
       }
       if (performance.now() - totalStart > MAX_TOOL_LOOP_WALL_MS) {
         log.warn(`Tool loop exceeded wall-time ceiling (${MAX_TOOL_LOOP_WALL_MS}ms) — forcing final response`);
-        const text = await this.forceFinalResponseAtToolLimit(messages, systemPrompt, systemDynamic);
-        this.stopHeartbeat();
-        this.emitThinking('');
-        this.emitToolActivitySummary(text);
-        const totalMs = performance.now() - totalStart;
-        this.emitToolLoopComplete(toolCallCount, totalMs, toolFailures);
-        return text;
+        return this.finalizeForcedResponse(s, totalStart, iteration);
       }
 
       // Check if the browser session was externally invalidated (tab closed, CDP died, etc.)
-      // Only relevant for interactive loops — headless loops with isolated pages are independent.
       if (!this._isolatedPage && isSessionInvalidated()) {
         clearSessionInvalidated();
         log.warn('Browser session invalidated between iterations');
-        // Don't crash — let the LLM know and continue
-        messages.push(
+        s.messages.push(
           makeMessage(
             'user',
             '[SYSTEM: The browser tab was closed or the browser session was lost. Please ask the user to navigate to a page first before using browser tools.]'
@@ -1038,31 +1151,12 @@ export class ToolLoop {
         );
       }
 
-      if (toolCallCount >= MAX_TOOL_CALLS) {
-        // Ask the user if they want to continue
-        const shouldContinue = await this.askUserToContinue(toolCallCount);
-        if (shouldContinue) {
-          toolCallCount = 0; // Reset counter for another round
-          log.info(`User chose to continue — tool call counter reset`);
-          messages.push(
-            makeMessage(
-              'user',
-              '[SYSTEM: The user has granted you additional tool calls. Continue working on the task. Pick up where you left off.]'
-            )
-          );
-        } else {
-          const text = await this.forceFinalResponseAtToolLimit(messages, systemPrompt, systemDynamic);
-          this.stopHeartbeat();
-          this.emitThinking('');
-          this.emitToolActivitySummary(text);
-          const totalMs = performance.now() - totalStart; log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${toolCallCount}`); perfLog("tool-loop", "total-wall-time", totalMs, { iterations: iteration + 1, toolCalls: toolCallCount });
-          this.emitToolLoopComplete(toolCallCount, totalMs, toolFailures);
-          return text;
-        }
-      }
+      // Tool call limit reached — ask user to continue or force final response
+      const limitResult = await this.checkToolCallLimit(s, totalStart, iteration);
+      if (limitResult !== null) return limitResult;
 
-      if (toolCallCount === MAX_TOOL_CALLS - 5) {
-        messages.push(
+      if (s.toolCallCount === s.maxToolCalls - 5) {
+        s.messages.push(
           makeMessage(
             'user',
             '[SYSTEM: Approaching tool limit. Prioritize breadth — address ALL parts of the user\'s request. If you have not finished, you will be able to continue.]'
@@ -1070,325 +1164,43 @@ export class ToolLoop {
         );
       }
 
-      // Deterministic intent router + progressive tool exposure:
-      // tier 0: strict class-filtered tools
-      // tier 1: class-filtered + bridge tools
-      // tier 2: full toolset
-      let tools: ToolArray | [] = [];
-      if (toolCallCount >= MAX_TOOL_CALLS) {
-        tools = [];
-      } else if (singlePassPageRead && pageReadFinalizeQueued) {
-        tools = [];
-        systemPrompt = minimalStatic;
-        log.info('[PageRead] Finalization queued — skipping tool definitions.');
-      } else if (iteration === 0 && enriched.intent === 'chat-only') {
-        tools = [];
-        systemPrompt = minimalStatic; // Use minimal prompt for chat-only (~800 tokens vs ~2K)
-        log.info('Intent router: chat-only — using minimal prompt, skipping tool definitions');
-        perfLog('intent-router', 'route-chat-only', 0, { message: augmentedMessage.slice(0, 80) });
-      } else {
-        if (iteration > 0 && toolExposureTier === 0 && !noPromptCacheMode) {
-          toolExposureTier = 1;
-        }
+      // Select tools for this iteration
+      const tools = this.selectIterationTools(s, iteration);
 
-        const toolClass = enriched.toolClass;
-        let filteredTools =
-          toolExposureTier === 0
-            ? applyToolClassFilter(toolClass, false)
-            : toolExposureTier === 1
-              ? applyToolClassFilter(toolClass, true)
-              : (ALL_TOOLS as ToolArray);
-
-        if (toolExposureTier === 0) {
-          if (toolClass === 'browser') {
-            log.info(`Intent router: browser-only (tier=0) — ${filteredTools.length} tools (skipped ${ALL_TOOLS.length - filteredTools.length})`);
-          } else if (toolClass === 'local') {
-            log.info(`Intent router: local-only (tier=0) — ${filteredTools.length} tools (skipped ${ALL_TOOLS.length - filteredTools.length})`);
-          } else {
-            log.info(`Intent router: all-tools (tier=0) — ${filteredTools.length} tools`);
-          }
-        } else if (toolExposureTier === 1) {
-          log.info(`Intent router: expanded class set (tier=1) — ${filteredTools.length}/${ALL_TOOLS.length} tools`);
-        } else {
-          log.info(`Intent router: full set (tier=2) — ${ALL_TOOLS.length} tools`);
-        }
-
-        // If archetype says skip browser tools, additionally filter
-        if (enriched.strategy.skipBrowserTools && toolClass !== 'local') {
-          filteredTools = filteredTools.filter(t => !t.name.startsWith('browser_') || t.name === 'browser_search' || t.name === 'browser_search_rich');
-          log.info(`Archetype ${enriched.strategy.archetype}: filtered to ${filteredTools.length} tools (browser tools skipped)`);
-        }
-
-        if (enriched.strategy.archetype === 'media-extract') {
-          filteredTools = filterMediaExtractTools(filteredTools, mediaExtractAuthFallbackHint);
-          log.info(`Archetype media-extract: restricted browser tools to non-visual read/extract (count=${filteredTools.length})`);
-        }
-
-        if (singlePassPageRead) {
-          filteredTools = filteredTools.filter((t) => PAGE_READ_MINIMAL_TOOL_NAMES.has(t.name));
-          log.info(`Archetype page-read: reduced to minimal toolset (${filteredTools.length} tools)`);
-        }
-
-        tools = filteredTools;
-      }
-
-      tools = filterToolsForBrowserHealth(tools);
-      if (noPromptCacheMode) {
-        const before = tools.length;
-        tools = optimizeToolsForUncachedRuntime(tools);
-        if (tools.length !== before) {
-          log.info(`[UncachedRuntime] Reduced tools ${before} -> ${tools.length}`);
-        }
-        if (iteration > 0) {
-          systemPrompt = minimalStatic;
-        }
-      }
-      if (lockedToolNames) {
-        const before = tools.length;
-        tools = tools.filter((t) => lockedToolNames!.has(t.name)) as typeof tools;
-        if (tools.length !== before) {
-          log.info(`[ToolSetLock] Reused locked toolset (${tools.length}/${before})`);
-        }
-      } else if (tools.length > 0 && enriched.intent === 'tools') {
-        lockedToolNames = new Set(tools.map((t) => t.name));
-        log.info(`[ToolSetLock] Locked ${lockedToolNames.size} tools for this run`);
-      }
-
-      const browserHealthStatus = getBrowserStatus().status;
-      if (!browserDegradedHintInjected && (browserHealthStatus === 'error' || browserHealthStatus === 'busy')) {
-        browserDegradedHintInjected = true;
-        messages.push(makeMessage(
-          'user',
-          '[SYSTEM: Playwright browser automation is currently unavailable. Prefer local tools (file_read/file_edit/shell_exec/etc.) and API-backed browser_search/news/shopping/places/images. Do NOT rely on browser_read_page/browser_click/browser_type/browser_screenshot until browser health recovers.]'
-        ));
-      }
-
-      // Set up streaming with HTML interception
-      const interceptor = createInterceptor();
-      let streamedFullText = '';
-      // For tool-driven runs, defer visible streaming until we confirm this turn
-      // is final (no further tool calls). Prevents preview text from flashing,
-      // then disappearing when the model decides to call more tools.
-      const delayVisibleStream = enriched.intent === 'tools';
-
-      // Only use the onText callback for streaming;
-      // it fires synchronously per text_delta chunk
-      const onText = (chunk: string) => {
-        if (this.emitter.isDestroyed()) return;
-        streamedFullText += chunk;
-        if (!delayVisibleStream) {
-          this.handleStreamChunk(chunk, interceptor);
-        }
-      };
-
-      // Compress old tool results before sending — keeps last N at full size (model-tier aware),
-      // truncates everything older to ~1500 chars. Saves 50-70% input tokens on later iterations.
-      compressOldToolResults(messages, keepFullToolResults);
-
-      // Context size check — estimate chars, warn if huge, emergency compress if needed
-      // Thresholds are model-tier aware: Haiku triggers much earlier than Opus.
-      const estimatedTokens = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
-      if (estimatedTokens > this.limits.emergencyCompressionThreshold) {
-        log.warn(`[CONTEXT] Estimated ${estimatedTokens} tokens (limit ${this.limits.emergencyCompressionThreshold}) — emergency compression`);
-        emergencyCompressMessages(messages);
-      } else if (estimatedTokens > this.limits.compressionWarningThreshold) {
-        log.warn(`[CONTEXT] Estimated ${estimatedTokens} tokens (warn ${this.limits.compressionWarningThreshold}) — approaching limit`);
-      }
-
-      // First pass keeps a full budget for quality; intermediate tool loops stay small for speed.
-      const maxTokens = this.getMaxTokens(tools.length > 0, toolCallCount);
-      this.currentPhase = 'api-calling';
-      this.abortController = new AbortController();
-      const apiStart = performance.now();
-
-      // Heartbeat — emit a thinking indicator every 5s while waiting for API response.
-      // This prevents the UI from looking frozen during long Opus thinking time.
-      let heartbeatCount = 0;
-      const heartbeat = setInterval(() => {
-        heartbeatCount++;
-        if (!this.emitter.isDestroyed()) {
-          const elapsed = Math.round((performance.now() - apiStart) / 1000);
-          this.emitThinking(`Thinking... (${elapsed}s)`);
-        }
-      }, 5_000);
-
-      let response;
-      try {
-        // Enable compaction and context editing for models that support them
-        const currentModelConfig = getModelConfig(this.client.getModel());
-        const allowContextManagement = Boolean(currentModelConfig?.supportsCompaction);
-        response = await this.client.chat(messages, tools, systemPrompt, onText, {
-          maxTokens,
-          signal: this.abortController.signal,
-          dynamicSystemPrompt: systemDynamic,
-          enableCompaction: allowContextManagement,
-          enableContextEditing: allowContextManagement, // same gate as compaction for now
-          // Force at least one tool call on the first tool-intent pass.
-          // This aligns providers so action requests do not degrade to
-          // text-only refusals when tools are available.
-          forceToolUse: iteration === 0 && enriched.intent === 'tools' && tools.length > 0,
-          // Speculative tool execution: start running tools as soon as the model
-          // finishes streaming each tool_use block. By the time the full API
-          // response arrives, fast tools (shell_exec, file_read, etc.) are already
-          // done. The regular tool-loop phase checks earlyToolResults first and
-          // reuses the result instead of re-executing.
-          onToolUse: (toolUse) => {
-            // Only speculatively execute safe, stateless, read-only tools.
-            // Browser nav / clicks / writes could have side effects if the model
-            // later decides to change plan in a subsequent tool_use block.
-            // shell_exec excluded: goes through autonomy gate and may require approval.
-            // Running it speculatively would bypass the approval check.
-            const SPECULATIVE_SAFE = new Set([
-              'file_read', 'directory_tree', 'process_manager',
-              'browser_search', 'browser_news', 'browser_shopping',
-              'browser_places', 'browser_images', 'browser_search_rich',
-              'cache_read', 'sequential_thinking', 'memory_search',
-            ]);
-            if (SPECULATIVE_SAFE.has(toolUse.name)) {
-              log.debug(`Speculative exec starting: ${toolUse.name} (id=${toolUse.id})`);
-              const promise = this.startEarlyToolExecution(toolUse);
-              return promise;
-            }
-            return undefined;
-          },
-        });
-      } catch (err: any) {
-        clearInterval(heartbeat);
-        // AbortError from AbortController — user cancelled
-        if (err?.name === 'AbortError' || err?.name === 'APIUserAbortError' || this.aborted) {
-          log.info('API call aborted by user');
-          this.stopHeartbeat();
-          this.emitThinking('');
-          return '[Stopped]';
-        }
-        throw err;
-      }
-      clearInterval(heartbeat);
-      const apiDurationMs = performance.now() - apiStart;
-      const { inputTokens: rIn, outputTokens: rOut, cacheReadInputTokens: cRead, cacheCreationInputTokens: cWrite } = response.usage;
-      totalInputTokensThisRun += (rIn || 0) + (cRead || 0) + (cWrite || 0);
-      this.runFreshInputTokens += rIn || 0;
-      this.runCachedInputTokens += (cRead || 0) + (cWrite || 0);
-      this.runOutputTokens += rOut || 0;
-      if ((cRead || 0) > 0 || (cWrite || 0) > 0) {
-        noPromptCacheMode = false;
-      } else if (iteration === 0) {
-        noPromptCacheMode = true;
-        log.info('[UncachedRuntime] No cache signals detected on first call; enabling compact uncached mode.');
-      }
-      llmStatsByIteration.push({
-        durationMs: apiDurationMs,
-        inputTokens: rIn || 0,
-        outputTokens: rOut || 0,
-        cacheReadInputTokens: cRead || 0,
-        cacheCreationInputTokens: cWrite || 0,
-      });
-      log.info(`API call #${iteration + 1}: ${apiDurationMs.toFixed(0)}ms, tokens: in=${rIn} out=${rOut} cache_read=${cRead} cache_write=${cWrite}`);
-      // Emit route info to renderer for transparency
-      if (!this.emitter.isDestroyed()) {
-        this.emitter.send(IPC_EVENTS.CHAT_ROUTE_INFO, {
-          model: response.model,
-          iteration: iteration + 1,
-          inputTokens: rIn || 0,
-          outputTokens: rOut || 0,
-          cacheReadTokens: cRead || 0,
-          durationMs: Math.round(apiDurationMs),
-        });
-        this.emitter.send(IPC_EVENTS.TOKEN_USAGE_UPDATE, {
-          inputTokens: rIn || 0,
-          outputTokens: rOut || 0,
-          cacheReadTokens: cRead || 0,
-          cacheCreateTokens: cWrite || 0,
-          model: response.model,
-          timestamp: Date.now(),
-        });
-      }
-      // Forward to dashboard executor for session cost tracking
-      tokenUsageCallback?.({
-        inputTokens: rIn || 0,
-        outputTokens: rOut || 0,
-        cacheReadTokens: cRead || 0,
-        cacheCreateTokens: cWrite || 0,
-        model: response.model,
-      });
-      if ((rIn || 0) > 150_000) {
-        log.warn(`High input token count: ${rIn} — approaching context limit`);
-      }
-      perfLog('tool-loop', `api-call-${iteration + 1}`, apiDurationMs, {
-        inputTokens: rIn,
-        outputTokens: rOut,
-        cacheReadInputTokens: cRead,
-        cacheCreationInputTokens: cWrite,
-        maxTokens,
-      });
-      if (this.aborted) {
-        this.stopHeartbeat();
-        this.emitThinking('');
-        if (interceptor.documentOpen) {
-          this.enqueue(() => closeLiveHtml());
-          this.emitLiveHtmlEnd();
-        }
-        await this.writeQueue;
-        return '[Stopped]';
-      }
+      // Make the LLM API call
+      const apiResult = await this.callLlmApi(s, tools, iteration, totalStart);
+      if (apiResult === '[Stopped]') return '[Stopped]';
+      const { response, streamedFullText, interceptor, delayVisibleStream } = apiResult;
 
       let toolCalls = this.extractToolCalls(response);
       const responseText = this.extractText(response).trim();
+
+      // Check page-read budget overrun
       if (
-        singlePassPageRead &&
+        s.singlePassPageRead &&
         toolCalls.length > 0 &&
-        totalInputTokensThisRun > PAGE_READ_TOTAL_INPUT_BUDGET
+        s.totalInputTokensThisRun > PAGE_READ_TOTAL_INPUT_BUDGET
       ) {
-        log.warn(`[PageRead] Total input ${totalInputTokensThisRun} exceeded budget ${PAGE_READ_TOTAL_INPUT_BUDGET} — forcing final answer.`);
+        log.warn(`[PageRead] Total input ${s.totalInputTokensThisRun} exceeded budget ${PAGE_READ_TOTAL_INPUT_BUDGET} — forcing final answer.`);
         const assistantContent = response.content && response.content.length > 0
           ? response.content
           : [{ type: 'text', text: responseText || '' }];
-        messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
-        messages.push(makeMessage(
+        s.messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
+        s.messages.push(makeMessage(
           'user',
           '[SYSTEM: Stop calling tools. Use the gathered page state and provide the final answer now in concise form.]'
         ));
-        const text = await this.forceFinalResponseAtToolLimit(messages, systemPrompt, systemDynamic);
-        this.stopHeartbeat();
-        this.emitThinking('');
-        this.emitToolActivitySummary(text);
-        const totalMs = performance.now() - totalStart;
-        log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${toolCallCount}`);
-        this.emitToolLoopComplete(toolCallCount, totalMs, toolFailures);
-        return text;
+        return this.finalizeForcedResponse(s, totalStart, iteration);
       }
 
-      // Handle truncated tool calls — when max_tokens cuts off a file_write/create_document
-      // mid-generation, the client recovers the partial JSON and flags it with _truncated.
-      // Instead of executing a broken write, return an error asking the model to retry
-      // with the content split into smaller chunks or to continue from where it left off.
-      if (toolCalls.length > 0 && response.stopReason === 'max_tokens') {
-        const truncatedCalls = toolCalls.filter((tc: any) => {
-          // Check the original content block for _truncated flag
+      // Handle truncated tool calls
+      const truncateAction = this.handleTruncatedToolCalls(s, toolCalls, response, responseText);
+      if (truncateAction === 'continue') {
+        toolCalls = toolCalls.filter((tc: any) => {
           const block = response.content?.find((b: any) => b.type === 'tool_use' && b.id === tc.id);
-          return block && (block as any)._truncated;
+          return !(block && (block as any)._truncated);
         });
-        if (truncatedCalls.length > 0) {
-          const names = truncatedCalls.map((tc: any) => tc.name).join(', ');
-          log.warn(`[MaxTokens] ${truncatedCalls.length} tool call(s) truncated: ${names} — asking model to retry`);
-          // Remove truncated calls — don't execute partial file writes
-          const truncatedIds = new Set(truncatedCalls.map((tc: any) => tc.id));
-          toolCalls = toolCalls.filter((tc: any) => !truncatedIds.has(tc.id));
-          // If all calls were truncated, push the assistant message + error and continue
-          const assistantContent = response.content && response.content.length > 0
-            ? response.content
-            : [{ type: 'text', text: responseText || '' }];
-          messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
-          // Add tool_result errors for truncated calls so the API accepts the follow-up
-          const errorResults = truncatedCalls.map((tc: any) => ({
-            type: 'tool_result',
-            tool_use_id: tc.id,
-            content: `[Error] This tool call was truncated by max_tokens — the content was cut off mid-generation. Write ONE file at a time. If a single file is very large (300+ lines), split it into 2 file_write calls: first write the top half, then append or write the bottom half.`,
-            is_error: true,
-          }));
-          messages.push(makeMessage('user', JSON.stringify(errorResults)));
-          continue; // retry the iteration
-        }
+        continue;
       }
 
       log.debug(`iteration=${iteration}, toolCalls=${toolCalls.length}, streamedText=${streamedFullText.length}, mode=${interceptor.mode}, docOpen=${interceptor.documentOpen}`);
@@ -1398,465 +1210,815 @@ export class ToolLoop {
         const hasThinking = toolCalls.some(tc => tc.name === 'sequential_thinking');
         if (!hasThinking) {
           const ASSESSMENT_RE = /\b(assess|evaluate|plan|consider|what might break|refactor|restructure|reorganize|before making|first check|think through)\b/i;
-          if (ASSESSMENT_RE.test(augmentedMessage)) {
+          if (ASSESSMENT_RE.test(s.augmentedMessage)) {
             log.warn('Assessment signal detected in user message but sequential_thinking was not invoked');
           }
         }
       }
+
+      // No tool calls — handle final response or retry
       if (toolCalls.length === 0) {
-        if (delayVisibleStream && streamedFullText) {
-          this.handleStreamChunk(streamedFullText, interceptor);
-        }
-
-        // TASK CREATION RETRY — if the LLM was supposed to call task_create but
-        // returned text instead (common hallucination: writes a fake task ID in prose),
-        // re-inject its response as context and force one more iteration.
-        if (
-          iteration === 0 &&
-          toolCallCount === 0 &&
-          enriched.strategy.systemHint?.includes('task_create') &&
-          responseText &&
-          !responseText.includes('[Stopped]')
-        ) {
-          log.warn('[TaskRetry] LLM returned text instead of calling task_create — forcing retry');
-          const assistantContent = response.content && response.content.length > 0
-            ? response.content
-            : [{ type: 'text', text: responseText }];
-          messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
-          messages.push(makeMessage('user',
-            '[System] ERROR: You did NOT call the task_create tool. You wrote a text response instead. The task was NOT created. You MUST call the task_create tool NOW. Do not respond with text — use the tool.'
-          ));
-          if (toolExposureTier < 2) {
-            toolExposureTier = (toolExposureTier + 1) as 0 | 1 | 2;
-            log.warn(`[ToolExposure] Escalating tier to ${toolExposureTier} after task tool miss`);
-          }
-          this.emitStreamReset();
-          // Clear streamed text so the retry response replaces it
-          finalResponseParts.length = 0;
-          this.hasStreamedText = false;
-          continue;
-        }
-
-        // CAPABILITY DENIAL RETRY — detect when the model hallucinates that it
-        // lacks abilities it actually has (browser, shell, file system, etc.).
-        // Common with smaller models like Haiku that ignore system prompt instructions.
-        // Only retry once (iteration < 2) and only when tools were provided.
-        if (
-          iteration < this.limits.capabilityDenialMaxIteration &&
-          tools.length > 0 &&
-          responseText &&
-          CAPABILITY_DENIAL_RE.test(responseText)
-        ) {
-          log.warn(`[CapabilityDenial] Model falsely claimed it cannot do something — forcing retry (iteration=${iteration}, maxRetry=${this.limits.capabilityDenialMaxIteration})`);
-          const assistantContent = response.content && response.content.length > 0
-            ? response.content
-            : [{ type: 'text', text: responseText }];
-          messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
-          messages.push(makeMessage('user',
-            '[System] CORRECTION: Your previous response is WRONG. You DO have full browser control, local system access via shell_exec, and file system access. You are NOT a text-based assistant — you are an agent with tools. Review your available tools and USE THEM to fulfill the user\'s request. Do not apologize or ask clarifying questions — take action NOW.'
-          ));
-          if (toolExposureTier < 2) {
-            toolExposureTier = (toolExposureTier + 1) as 0 | 1 | 2;
-            log.warn(`[ToolExposure] Escalating tier to ${toolExposureTier} after capability denial`);
-          }
-          this.emitStreamReset();
-          finalResponseParts.length = 0;
-          this.hasStreamedText = false;
-          // Also ensure we're using the full standard prompt, not minimal
-          systemPrompt = standardStatic;
-          continue;
-        }
-
-        if (enriched.intent === 'tools' && tools.length > 0 && toolExposureTier < 2 && !singlePassPageRead && !noPromptCacheMode) {
-          toolExposureTier = (toolExposureTier + 1) as 0 | 1 | 2;
-          log.warn(`[ToolExposure] Escalating tier to ${toolExposureTier} after no tool calls`);
-          messages.push(makeMessage(
-            'user',
-            '[SYSTEM: You returned text without calling tools. Call the most appropriate available tool(s) now and continue executing the task.]'
-          ));
-          this.emitStreamReset();
-          finalResponseParts.length = 0;
-          this.hasStreamedText = false;
-          continue;
-        }
-
-        // Prefer full streamed text when available. Some providers can return
-        // a truncated/suffix final text payload even though the stream emitted
-        // the complete response.
-        if (streamedFullText) {
-          appendUniqueResponsePart(finalResponseParts, streamedFullText);
-        } else if (responseText) {
-          appendUniqueResponsePart(finalResponseParts, responseText);
-        }
-
-        // If the model was truncated by max_tokens, continue seamlessly.
-        // Do NOT finalize the stream yet — the continuation will keep appending
-        // to the same streaming container, preventing duplicate chat bubbles.
-        const willContinue = response.stopReason === 'max_tokens' && continuationCount < MAX_FINAL_RESPONSE_CONTINUATIONS;
-        if (willContinue) {
-          continuationCount += 1;
-          const contContent = response.content && response.content.length > 0
-            ? response.content
-            : [{ type: 'text', text: '[Processing...]' }];
-          messages.push(makeMessage('assistant', JSON.stringify(contContent)));
-          messages.push(
-            makeMessage(
-              'user',
-              '[SYSTEM: Your previous response was cut off by a token limit. Continue exactly where you left off, with no repetition. Do not re-state what you already said. Finish all remaining required sections. Do NOT ask a new question or request more details.]'
-            )
-          );
-          this.emitThinking(`Continuing response (${continuationCount})...`);
-          continue;
-        }
-
-        // Truly final response — finish any open HTML stream
-        await this.finishStream(interceptor);
-        if (streamedFullText) {
-          this.streamed = true;
-        }
-
-        this.stopHeartbeat();
-        this.emitThinking('');
-        const finalText = dedupeFinalResponseText(finalResponseParts.join('\n').trim());
-        this.emitToolActivitySummary(finalText);
-        const totalMs = performance.now() - totalStart; log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${toolCallCount}`); perfLog("tool-loop", "total-wall-time", totalMs, { iterations: iteration + 1, toolCalls: toolCallCount });
-        // Record successful strategy for future hint generation
-        strategyCache.record(cacheKey, allToolNamesUsed, iteration + 1, totalMs, true, finalText);
-        this.emitToolLoopComplete(toolCallCount, totalMs, toolFailures);
-        return finalText;
+        const noToolResult = await this.handleNoToolCalls(
+          s, response, responseText, streamedFullText, interceptor,
+          delayVisibleStream, tools, iteration, totalStart,
+        );
+        if (noToolResult !== null) return noToolResult;
+        continue; // retry was triggered
       }
 
-      continuationCount = 0;
-
-      // Tool calls found — reset the streamed-text flag for the next iteration
-      // but do NOT emit a stream reset to the renderer. The old emitStreamReset()
-      // cleared the chat bubble between iterations, causing visible flickering.
-      // The final response replaces all streamed content anyway via
-      // finalizeAssistantMessage(), so intermediate text is harmless.
-      this.hasStreamedText = false;
-
-      // Tool calls found — the LLM sometimes emits text before tool_use blocks.
-      // That text was streamed to the renderer; it's harmless but we don't need to act on it.
-      // Reset the write queue for the next iteration.
-      this.writeQueue = Promise.resolve();
-      // Guard: ensure assistant message always has non-empty content.
-      // An empty content array would cause a 400 error from the Anthropic API.
-      const assistantContent = response.content && response.content.length > 0
-        ? response.content
-        : [{ type: 'text', text: '[Processing...]' }];
-      messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
-
-      const toolResults: Array<{
-        type: 'tool_result';
-        tool_use_id: string;
-        content: string | Array<{ type: string;[key: string]: unknown }>;
-      }> = [];
-
-      // Build execution tasks, handling search dedup inline
-      const execTasks: ExecutionTask[] = [];
-      const currentAutonomyMode = (store.get('autonomyMode') as string) || 'guided';
-      for (const toolCall of toolCalls) {
-        if (
-          currentAutonomyMode !== 'unrestricted' &&
-          enriched.strategy.archetype === 'media-extract' &&
-          MEDIA_EXTRACT_FORBIDDEN_BROWSER_TOOLS.has(toolCall.name)
-        ) {
-          execTasks.push({
-            toolCall,
-            skip: 'Visual browser actions are disabled for media extraction. Use read/extract tools or yt-dlp.',
-          });
-          continue;
-        }
-        if (
-          currentAutonomyMode !== 'unrestricted' &&
-          toolCall.name === 'shell_exec' &&
-          enriched.strategy.archetype === 'media-extract'
-        ) {
-          const cmd = String(toolCall.input?.command || '');
-          if (MEDIA_EXTRACT_FORBIDDEN_SHELL_RE.test(cmd)) {
-            execTasks.push({
-              toolCall,
-              skip: 'Direct curl/ffmpeg/install/automation commands are disabled for media extraction. Use yt-dlp.',
-            });
-            continue;
-          }
-        }
-        if (SEARCH_TOOL_NAMES.has(toolCall.name)) {
-          const query = String(toolCall.input?.query || '');
-          if (query && isDuplicateSearch(toolCall.name, query, searchHistory)) {
-            execTasks.push({ toolCall, skip: 'You already searched for something very similar. Use your previous results.' });
-            continue;
-          }
-          if (query) {
-            const tokens = normalizeTokens(query);
-            searchHistory.push({
-              toolName: toolCall.name,
-              tokens,
-              signature: makeSearchSignature(tokens),
-              raw: query,
-            });
-          }
-        }
-        if (toolCall.name === 'create_document') {
-          this.documentProgressEnabled = true;
-          this.emitDocProgress({
-            stage: 'generating',
-            stageLabel: 'Writing content...',
-            stageNumber: 1,
-            totalStages: 5,
-          });
-          const llmMetrics = sumLlmStats(llmStatsByIteration);
-          execTasks.push({
-            toolCall,
-            localContext: {
-              conversationId: this.runContext?.conversationId,
-              messageId: this.runContext?.messageId,
-              llmMetrics,
-              onDocProgress: (event) => this.emitDocProgress(event),
-            },
-          });
-          continue;
-        }
-        execTasks.push({ toolCall });
-      }
-
-      // Execute all tool calls concurrently
-      // Exclude sequential_thinking from the tool call counter — it's a reasoning
-      // scratchpad with zero side effects and shouldn't eat into MAX_TOOL_CALLS.
-      const countableTools = execTasks.filter(t => t.toolCall.name !== 'sequential_thinking' && t.toolCall.name !== 'deep_research').length;
-      toolCallCount += countableTools;
-      // Track tool names for strategy cache
-      for (const t of execTasks) {
-        if (!t.skip) allToolNamesUsed.push(t.toolCall.name);
-      }
-      if (execTasks.length > 0) {
-        this.emitThinking(generateThought(execTasks[0].toolCall.name, execTasks[0].toolCall.input));
-      }
-
-      this.currentPhase = 'tools-running';
-      const toolsStart = performance.now();
-      const results = await this.executeToolsParallel(execTasks);
-      const toolsBatchMs = performance.now() - toolsStart;
-      log.debug(`All tools (parallel): ${toolsBatchMs.toFixed(0)}ms`);
-      perfLog('tool-loop', `tools-batch-iter-${iteration + 1}`, toolsBatchMs, { count: toolCalls.length });
-
-      if (this.aborted) {
-        this.stopHeartbeat();
-        this.emitThinking('');
-        return '[Stopped]';
-      }
-
-      const resultMap = new Map(results.map((r) => [r.id, r.content]));
-      let errorNudge: string | null = null;
-      let hardFailuresThisIteration = 0;
-      for (const toolCall of toolCalls) {
-        const rawResult = resultMap.get(toolCall.id);
-        let resultContent = (rawResult && rawResult.trim() !== '') ? rawResult : 'Tool execution failed';
-        const recorded = this.activityLog.find((e) => e.id === toolCall.id);
-        if (recorded?.status === 'error' || recorded?.status === 'warning') {
-          if (recorded?.status === 'error') {
-            toolFailures += 1;
-            hardFailuresThisIteration += 1;
-          }
-
-          // Track repeated failures per tool+target to inject recovery guidance
-          const target = String(toolCall.input?.command || toolCall.input?.url || toolCall.input?.query || '').slice(0, 80);
-          const failKey = `${toolCall.name}:${target}`;
-          const existing = this.failureTracker.get(failKey);
-          const count = (existing?.count || 0) + 1;
-          this.failureTracker.set(failKey, { count, lastError: resultContent.slice(0, 200) });
-
-          if (count === 2) {
-            errorNudge = `[System] The tool "${toolCall.name}" has failed twice on a similar target. Consider a different approach — use a different tool, change the URL/command, or simplify the request.`;
-          } else if (count >= 3) {
-            errorNudge = `[System] "${toolCall.name}" has failed ${count} times on a similar target. This is likely a structural issue, not a transient one. STOP retrying the same approach. Try: (1) a completely different tool, (2) break the task into smaller steps, (3) verify the target exists first with a simpler check, or (4) report what you found so far and ask the user for guidance.`;
-          }
-        } else {
-          // Clear failure tracker on success for this tool
-          const target = String(toolCall.input?.command || toolCall.input?.url || toolCall.input?.query || '').slice(0, 80);
-          this.failureTracker.delete(`${toolCall.name}:${target}`);
-        }
-
-        if (
-          enriched.strategy.archetype === 'media-extract' &&
-          toolCall.name === 'shell_exec'
-        ) {
-          const cmd = String(toolCall.input?.command || '');
-          if (
-            !mediaExtractFallbackUsed &&
-            MEDIA_EXTRACT_CURL_FFMPEG_RE.test(cmd) &&
-            MEDIA_EXTRACT_CDN_DENY_RE.test(resultContent)
-          ) {
-            mediaExtractFallbackUsed = true;
-            if (mediaExtractUrl) {
-              const preExtractorMs = performance.now() - totalStart;
-              perfLog('media-extract', 'pre-extractor-delay', preExtractorMs, { tool: 'yt-dlp', fallback: true });
-              const safeCmd = buildYtDlpCommand(mediaExtractUrl, mediaExtractPreferredTool, mediaExtractOutputDir);
-              if (safeCmd) {
-                log.warn('[MediaExtract] CDN auth error detected — falling back to yt-dlp');
-                try {
-                  const fallbackResult = await runYtDlpWithCookies(mediaExtractUrl, safeCmd);
-                  const totalMs = performance.now() - totalStart;
-                  perfLog('media-extract', 'fallback-total', totalMs, { tool: 'yt-dlp', success: true });
-                  resultContent =
-                    `${resultContent}\n\n[Fast-path fallback via yt-dlp]\n${fallbackResult}`;
-                } catch (err: any) {
-                  const totalMs = performance.now() - totalStart;
-                  perfLog('media-extract', 'fallback-total', totalMs, { tool: 'yt-dlp', success: false });
-                  log.warn(`[MediaExtract] yt-dlp fallback failed: ${err?.message}`);
-                  mediaExtractAuthFallbackHint = true;
-                  applyMediaExtractAuthFallbackHint();
-                  resultContent =
-                    `${resultContent}\n\n[Fast-path fallback failed — use browser-auth capture to extract the media URL]`;
-                }
-              } else {
-                mediaExtractAuthFallbackHint = true;
-                applyMediaExtractAuthFallbackHint();
-                resultContent =
-                  `${resultContent}\n\n[yt-dlp unavailable — use browser-auth capture to extract the media URL]`;
-              }
-            } else {
-              mediaExtractAuthFallbackHint = true;
-              applyMediaExtractAuthFallbackHint();
-              resultContent =
-                `${resultContent}\n\n[Media URL missing — use browser-auth capture to extract the media URL]`;
-            }
-          }
-        }
-
-        if (toolCall.name === 'create_document' && resultContent.startsWith('[Error creating document:')) {
-          this.emitDocProgress({
-            stage: 'error',
-            stageLabel: 'Document generation failed',
-            stageNumber: 5,
-            totalStages: 5,
-            error: resultContent.replace('[Error creating document:', '').replace(/\]$/, '').trim(),
-          });
-        }
-
-        if (singlePassPageRead && toolCall.name === 'browser_read_page') {
-          pageReadReadAttempts += 1;
-          if (/(?:\bunread\b|\binbox\b|\bfolder\b|\bmail\b|\bmessage\b)/i.test(resultContent)) {
-            pageReadEvidenceReady = true;
-          }
-        }
-
-        // Detect create_document tool results and emit IPC event
-        if (toolCall.name === 'create_document') {
-          try {
-            const docResult = JSON.parse(resultContent);
-            if (docResult.__clawdia_document__ && !this.emitter.isDestroyed()) {
-              const notifyStart = performance.now();
-              this.emitter.send(IPC_EVENTS.CHAT_DOCUMENT_CREATED, {
-                filePath: docResult.filePath,
-                filename: docResult.filename,
-                sizeBytes: docResult.sizeBytes,
-                format: docResult.format,
-              });
-              const notifyMs = performance.now() - notifyStart;
-              const timing = docResult.timing || {};
-              const totalMs = Number(timing.totalMs || 0) + notifyMs;
-              const llmMs = Number(timing.phase1LlmGenerationMs || 0);
-              const parseMs = Number(timing.phase2ContentParsingMs || 0);
-              const assemblyMs = Number(timing.phase3DocumentAssemblyMs || 0);
-              const writeMs = Number(timing.phase4FileWriteMs || 0);
-              const bottlenecks = [
-                { label: 'LLM generation', value: llmMs },
-                { label: 'Content parsing', value: parseMs },
-                { label: 'Document assembly', value: assemblyMs },
-                { label: 'File write', value: writeMs },
-                { label: 'Renderer notification', value: notifyMs },
-              ];
-              const bottleneck = bottlenecks.reduce((max, item) => (item.value > max.value ? item : max), bottlenecks[0]);
-              const bottleneckPct = totalMs > 0 ? (bottleneck.value / totalMs) * 100 : 0;
-              log.info(
-                `[DOC-TIMING] Document created: "${docResult.filename}"\n` +
-                `  Total: ${(totalMs / 1000).toFixed(2)}s\n` +
-                `  Phase 1 - LLM generation: ${(llmMs / 1000).toFixed(2)}s (${Number(timing.llmIterations || 0)} iterations, ${Number(timing.llmTokensIn || 0)} tokens in, ${Number(timing.llmTokensOut || 0)} tokens out)\n` +
-                `  Phase 2 - Content parsing: ${(parseMs / 1000).toFixed(2)}s\n` +
-                `  Phase 3 - Document assembly: ${(assemblyMs / 1000).toFixed(2)}s\n` +
-                `  Phase 4 - File write: ${(writeMs / 1000).toFixed(2)}s\n` +
-                `  Phase 5 - Renderer notification: ${(notifyMs / 1000).toFixed(2)}s\n` +
-                `  Bottleneck: ${bottleneck.label} (${bottleneckPct.toFixed(1)}%)`
-              );
-              this.emitDocProgress({
-                stage: 'complete',
-                stageLabel: 'Done',
-                stageNumber: 5,
-                totalStages: 5,
-                detail: docResult.filename,
-                filename: docResult.filename,
-                writeCompletedAtMs: Date.now(),
-              });
-            }
-          } catch {
-            // Non-JSON tool result (usually error text) — ignore.
-          }
-        }
-
-        // Detect image results (e.g. browser_screenshot) and build multi-part
-        // tool_result content with image + text blocks for the Anthropic API.
-        const imageContent = parseImageResult(resultContent);
-        if (imageContent) {
-          toolResults.push({
-            type: 'tool_result',
-            tool_use_id: toolCall.id,
-            content: imageContent,
-          });
-        } else {
-          toolResults.push({
-            type: 'tool_result',
-            tool_use_id: toolCall.id,
-            content: resultContent,
-          });
-        }
-      }
-
-      this.currentPhase = 'synthesizing';
-      this.emitThinking(generateSynthesisThought(toolCallCount));
-      // Guard: never push an empty tool_results array — would cause empty content error
-      if (toolResults.length > 0) {
-        messages.push(makeMessage('user', JSON.stringify(toolResults)));
-      } else {
-        log.warn('[SANITIZE] No tool results to push — adding placeholder');
-        messages.push(makeMessage('user', '[All tool results were empty]'));
-      }
-
-      // Inject error recovery nudge after tool results so the LLM sees it
-      if (errorNudge) {
-        log.info(`[ErrorRecovery] Injecting nudge: ${errorNudge.slice(0, 100)}`);
-        messages.push(makeMessage('user', errorNudge));
-      }
-
-      if (singlePassPageRead && (pageReadEvidenceReady || pageReadReadAttempts >= 1)) {
-        pageReadFinalizeQueued = true;
-        messages.push(makeMessage(
-          'user',
-          '[SYSTEM: Page read completed. Do NOT call more tools. Return the final answer based on the latest page content and clearly state what was found.'
-        ));
-      }
-
-      if (hardFailuresThisIteration > 0 && lockedToolNames && !toolsetUnlockedAfterFailure) {
-        lockedToolNames = null;
-        toolsetUnlockedAfterFailure = true;
-        if (toolExposureTier < 2) {
-          toolExposureTier = (toolExposureTier + 1) as 0 | 1 | 2;
-        }
-        log.warn('[ToolSetLock] Released locked toolset after hard failure to allow recovery.');
-      }
+      // Tool calls found — execute them and process results
+      s.continuationCount = 0;
+      await this.executeAndProcessToolResults(
+        s, toolCalls, response, responseText, iteration, totalStart,
+      );
     }
 
     // Iteration limit reached — force a final response
-    log.warn(`Iteration limit (${maxIterations}) reached, toolCalls: ${toolCallCount}`);
-    const text = await this.forceFinalResponseAtToolLimit(messages, systemPrompt, systemDynamic);
+    log.warn(`Iteration limit (${s.maxIterations}) reached, toolCalls: ${s.toolCallCount}`);
+    const text = await this.forceFinalResponseAtToolLimit(s.messages, s.systemPrompt, s.systemDynamic);
     this.stopHeartbeat();
     this.emitThinking('');
     this.emitToolActivitySummary(text);
     const totalMsMax = performance.now() - totalStart;
-    log.warn(`Total wall time: ${totalMsMax.toFixed(0)}ms, iterations: ${maxIterations}, toolCalls: ${toolCallCount} — exceeded max iterations`);
-    perfLog('tool-loop', 'total-wall-time-MAX', totalMsMax, { iterations: maxIterations, toolCalls: toolCallCount });
-    this.emitToolLoopComplete(toolCallCount, totalMsMax, toolFailures);
+    log.warn(`Total wall time: ${totalMsMax.toFixed(0)}ms, iterations: ${s.maxIterations}, toolCalls: ${s.toolCallCount} — exceeded max iterations`);
+    perfLog('tool-loop', 'total-wall-time-MAX', totalMsMax, { iterations: s.maxIterations, toolCalls: s.toolCallCount });
+    this.emitToolLoopComplete(s.toolCallCount, totalMsMax, s.toolFailures);
     return text;
+  }
+
+  /** Force final response and clean up — shared by wall-time and page-read budget exits. */
+  private async finalizeForcedResponse(
+    s: LlmLoopState,
+    totalStart: number,
+    iteration: number,
+  ): Promise<string> {
+    const text = await this.forceFinalResponseAtToolLimit(s.messages, s.systemPrompt, s.systemDynamic);
+    this.stopHeartbeat();
+    this.emitThinking('');
+    this.emitToolActivitySummary(text);
+    const totalMs = performance.now() - totalStart;
+    log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${s.toolCallCount}`);
+    this.emitToolLoopComplete(s.toolCallCount, totalMs, s.toolFailures);
+    return text;
+  }
+
+  /** Check if tool call limit is reached; returns forced response or null to continue. */
+  private async checkToolCallLimit(
+    s: LlmLoopState,
+    totalStart: number,
+    iteration: number,
+  ): Promise<string | null> {
+    if (s.toolCallCount < s.maxToolCalls) return null;
+
+    const shouldContinue = await this.askUserToContinue(s.toolCallCount);
+    if (shouldContinue) {
+      s.toolCallCount = 0; // Reset counter for another round
+      log.info(`User chose to continue — tool call counter reset`);
+      s.messages.push(
+        makeMessage(
+          'user',
+          '[SYSTEM: The user has granted you additional tool calls. Continue working on the task. Pick up where you left off.]'
+        )
+      );
+      return null;
+    }
+
+    const text = await this.forceFinalResponseAtToolLimit(s.messages, s.systemPrompt, s.systemDynamic);
+    this.stopHeartbeat();
+    this.emitThinking('');
+    this.emitToolActivitySummary(text);
+    const totalMs = performance.now() - totalStart; log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${s.toolCallCount}`); perfLog("tool-loop", "total-wall-time", totalMs, { iterations: iteration + 1, toolCalls: s.toolCallCount });
+    this.emitToolLoopComplete(s.toolCallCount, totalMs, s.toolFailures);
+    return text;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-iteration: Select which tools to expose
+  // ---------------------------------------------------------------------------
+  private selectIterationTools(s: LlmLoopState, iteration: number): ToolArray | [] {
+    let tools: ToolArray | [] = [];
+    if (s.toolCallCount >= s.maxToolCalls) {
+      tools = [];
+    } else if (s.singlePassPageRead && s.pageReadFinalizeQueued) {
+      tools = [];
+      s.systemPrompt = s.minimalStatic;
+      log.info('[PageRead] Finalization queued — skipping tool definitions.');
+    } else if (iteration === 0 && s.enriched.intent === 'chat-only') {
+      tools = [];
+      s.systemPrompt = s.minimalStatic; // Use minimal prompt for chat-only (~800 tokens vs ~2K)
+      log.info('Intent router: chat-only — using minimal prompt, skipping tool definitions');
+      perfLog('intent-router', 'route-chat-only', 0, { message: s.augmentedMessage.slice(0, 80) });
+    } else {
+      if (iteration > 0 && s.toolExposureTier === 0 && !s.noPromptCacheMode) {
+        s.toolExposureTier = 1;
+      }
+
+      const toolClass = s.enriched.toolClass;
+      let filteredTools =
+        s.toolExposureTier === 0
+          ? applyToolClassFilter(toolClass, false)
+          : s.toolExposureTier === 1
+            ? applyToolClassFilter(toolClass, true)
+            : (ALL_TOOLS as ToolArray);
+
+      if (s.toolExposureTier === 0) {
+        if (toolClass === 'browser') {
+          log.info(`Intent router: browser-only (tier=0) — ${filteredTools.length} tools (skipped ${ALL_TOOLS.length - filteredTools.length})`);
+        } else if (toolClass === 'local') {
+          log.info(`Intent router: local-only (tier=0) — ${filteredTools.length} tools (skipped ${ALL_TOOLS.length - filteredTools.length})`);
+        } else {
+          log.info(`Intent router: all-tools (tier=0) — ${filteredTools.length} tools`);
+        }
+      } else if (s.toolExposureTier === 1) {
+        log.info(`Intent router: expanded class set (tier=1) — ${filteredTools.length}/${ALL_TOOLS.length} tools`);
+      } else {
+        log.info(`Intent router: full set (tier=2) — ${ALL_TOOLS.length} tools`);
+      }
+
+      // If archetype says skip browser tools, additionally filter
+      if (s.enriched.strategy.skipBrowserTools && toolClass !== 'local') {
+        filteredTools = filteredTools.filter(t => !t.name.startsWith('browser_') || t.name === 'browser_search' || t.name === 'browser_search_rich');
+        log.info(`Archetype ${s.enriched.strategy.archetype}: filtered to ${filteredTools.length} tools (browser tools skipped)`);
+      }
+
+      if (s.enriched.strategy.archetype === 'media-extract') {
+        filteredTools = filterMediaExtractTools(filteredTools, s.mediaExtractAuthFallbackHint);
+        log.info(`Archetype media-extract: restricted browser tools to non-visual read/extract (count=${filteredTools.length})`);
+      }
+
+      if (s.singlePassPageRead) {
+        filteredTools = filteredTools.filter((t) => PAGE_READ_MINIMAL_TOOL_NAMES.has(t.name));
+        log.info(`Archetype page-read: reduced to minimal toolset (${filteredTools.length} tools)`);
+      }
+
+      tools = filteredTools;
+    }
+
+    tools = filterToolsForBrowserHealth(tools);
+    if (s.noPromptCacheMode) {
+      const before = tools.length;
+      tools = optimizeToolsForUncachedRuntime(tools);
+      if (tools.length !== before) {
+        log.info(`[UncachedRuntime] Reduced tools ${before} -> ${tools.length}`);
+      }
+      // After first iteration, switch to minimal prompt to save tokens
+      s.systemPrompt = s.minimalStatic;
+    }
+    if (s.lockedToolNames) {
+      const before = tools.length;
+      tools = tools.filter((t) => s.lockedToolNames!.has(t.name)) as typeof tools;
+      if (tools.length !== before) {
+        log.info(`[ToolSetLock] Reused locked toolset (${tools.length}/${before})`);
+      }
+    } else if (tools.length > 0 && s.enriched.intent === 'tools') {
+      s.lockedToolNames = new Set(tools.map((t) => t.name));
+      log.info(`[ToolSetLock] Locked ${s.lockedToolNames.size} tools for this run`);
+    }
+
+    const browserHealthStatus = getBrowserStatus().status;
+    if (!s.browserDegradedHintInjected && (browserHealthStatus === 'error' || browserHealthStatus === 'busy')) {
+      s.browserDegradedHintInjected = true;
+      s.messages.push(makeMessage(
+        'user',
+        '[SYSTEM: Playwright browser automation is currently unavailable. Prefer local tools (file_read/file_edit/shell_exec/etc.) and API-backed browser_search/news/shopping/places/images. Do NOT rely on browser_read_page/browser_click/browser_type/browser_screenshot until browser health recovers.]'
+      ));
+    }
+
+    return tools;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-iteration: Make the LLM API call with streaming
+  // ---------------------------------------------------------------------------
+  private async callLlmApi(
+    s: LlmLoopState,
+    tools: ToolArray | [],
+    iteration: number,
+    totalStart: number,
+  ): Promise<{ response: any; streamedFullText: string; interceptor: StreamInterceptorState; delayVisibleStream: boolean } | '[Stopped]'> {
+    // Set up streaming with HTML interception
+    const interceptor = createInterceptor();
+    let streamedFullText = '';
+    const delayVisibleStream = s.enriched.intent === 'tools';
+
+    const onText = (chunk: string) => {
+      if (this.emitter.isDestroyed()) return;
+      streamedFullText += chunk;
+      if (!delayVisibleStream) {
+        this.handleStreamChunk(chunk, interceptor);
+      }
+    };
+
+    // Compress old tool results before sending
+    compressOldToolResults(s.messages, s.keepFullToolResults);
+
+    // Context size check
+    const estimatedTokens = s.messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+    if (estimatedTokens > this.limits.emergencyCompressionThreshold) {
+      log.warn(`[CONTEXT] Estimated ${estimatedTokens} tokens (limit ${this.limits.emergencyCompressionThreshold}) — emergency compression`);
+      emergencyCompressMessages(s.messages);
+    } else if (estimatedTokens > this.limits.compressionWarningThreshold) {
+      log.warn(`[CONTEXT] Estimated ${estimatedTokens} tokens (warn ${this.limits.compressionWarningThreshold}) — approaching limit`);
+    }
+
+    const maxTokens = this.getMaxTokens(tools.length > 0, s.toolCallCount);
+    this.currentPhase = 'api-calling';
+    this.abortController = new AbortController();
+    const apiStart = performance.now();
+
+    let heartbeatCount = 0;
+    const heartbeat = setInterval(() => {
+      heartbeatCount++;
+      if (!this.emitter.isDestroyed()) {
+        const elapsed = Math.round((performance.now() - apiStart) / 1000);
+        this.emitThinking(`Thinking... (${elapsed}s)`);
+      }
+    }, 5_000);
+
+    let response;
+    try {
+      const currentModelConfig = getModelConfig(this.client.getModel());
+      const allowContextManagement = Boolean(currentModelConfig?.supportsCompaction);
+      response = await this.client.chat(s.messages, tools, s.systemPrompt, onText, {
+        maxTokens,
+        signal: this.abortController.signal,
+        dynamicSystemPrompt: s.systemDynamic,
+        enableCompaction: allowContextManagement,
+        enableContextEditing: allowContextManagement,
+        forceToolUse: iteration === 0 && s.enriched.intent === 'tools' && tools.length > 0,
+        onToolUse: (toolUse) => {
+          const SPECULATIVE_SAFE = new Set([
+            'file_read', 'directory_tree', 'process_manager',
+            'browser_search', 'browser_news', 'browser_shopping',
+            'browser_places', 'browser_images', 'browser_search_rich',
+            'cache_read', 'sequential_thinking', 'memory_search',
+          ]);
+          if (SPECULATIVE_SAFE.has(toolUse.name)) {
+            log.debug(`Speculative exec starting: ${toolUse.name} (id=${toolUse.id})`);
+            const promise = this.startEarlyToolExecution(toolUse);
+            return promise;
+          }
+          return undefined;
+        },
+      });
+    } catch (err: any) {
+      clearInterval(heartbeat);
+      if (err?.name === 'AbortError' || err?.name === 'APIUserAbortError' || this.aborted) {
+        log.info('API call aborted by user');
+        this.stopHeartbeat();
+        this.emitThinking('');
+        return '[Stopped]';
+      }
+      throw err;
+    }
+    clearInterval(heartbeat);
+
+    // Record token usage
+    const apiDurationMs = performance.now() - apiStart;
+    const { inputTokens: rIn, outputTokens: rOut, cacheReadInputTokens: cRead, cacheCreationInputTokens: cWrite } = response.usage;
+    s.totalInputTokensThisRun += (rIn || 0) + (cRead || 0) + (cWrite || 0);
+    this.runFreshInputTokens += rIn || 0;
+    this.runCachedInputTokens += (cRead || 0) + (cWrite || 0);
+    this.runOutputTokens += rOut || 0;
+    if ((cRead || 0) > 0 || (cWrite || 0) > 0) {
+      s.noPromptCacheMode = false;
+    } else if (iteration === 0) {
+      s.noPromptCacheMode = true;
+      log.info('[UncachedRuntime] No cache signals detected on first call; enabling compact uncached mode.');
+    }
+    s.llmStatsByIteration.push({
+      durationMs: apiDurationMs,
+      inputTokens: rIn || 0,
+      outputTokens: rOut || 0,
+      cacheReadInputTokens: cRead || 0,
+      cacheCreationInputTokens: cWrite || 0,
+    });
+    log.info(`API call #${iteration + 1}: ${apiDurationMs.toFixed(0)}ms, tokens: in=${rIn} out=${rOut} cache_read=${cRead} cache_write=${cWrite}`);
+    // Emit route info to renderer for transparency
+    if (!this.emitter.isDestroyed()) {
+      this.emitter.send(IPC_EVENTS.CHAT_ROUTE_INFO, {
+        model: response.model,
+        iteration: iteration + 1,
+        inputTokens: rIn || 0,
+        outputTokens: rOut || 0,
+        cacheReadTokens: cRead || 0,
+        durationMs: Math.round(apiDurationMs),
+      });
+      this.emitter.send(IPC_EVENTS.TOKEN_USAGE_UPDATE, {
+        inputTokens: rIn || 0,
+        outputTokens: rOut || 0,
+        cacheReadTokens: cRead || 0,
+        cacheCreateTokens: cWrite || 0,
+        model: response.model,
+        timestamp: Date.now(),
+      });
+    }
+    // Forward to dashboard executor for session cost tracking
+    tokenUsageCallback?.({
+      inputTokens: rIn || 0,
+      outputTokens: rOut || 0,
+      cacheReadTokens: cRead || 0,
+      cacheCreateTokens: cWrite || 0,
+      model: response.model,
+    });
+    if ((rIn || 0) > 150_000) {
+      log.warn(`High input token count: ${rIn} — approaching context limit`);
+    }
+    perfLog('tool-loop', `api-call-${iteration + 1}`, apiDurationMs, {
+      inputTokens: rIn,
+      outputTokens: rOut,
+      cacheReadInputTokens: cRead,
+      cacheCreationInputTokens: cWrite,
+      maxTokens,
+    });
+    if (this.aborted) {
+      this.stopHeartbeat();
+      this.emitThinking('');
+      if (interceptor.documentOpen) {
+        this.enqueue(() => closeLiveHtml());
+        this.emitLiveHtmlEnd();
+      }
+      await this.writeQueue;
+      return '[Stopped]';
+    }
+
+    return { response, streamedFullText, interceptor, delayVisibleStream };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-iteration: Handle truncated tool calls from max_tokens
+  // ---------------------------------------------------------------------------
+  private handleTruncatedToolCalls(
+    s: LlmLoopState,
+    toolCalls: ToolCall[],
+    response: any,
+    responseText: string,
+  ): 'continue' | 'proceed' {
+    if (toolCalls.length === 0 || response.stopReason !== 'max_tokens') return 'proceed';
+
+    const truncatedCalls = toolCalls.filter((tc: any) => {
+      const block = response.content?.find((b: any) => b.type === 'tool_use' && b.id === tc.id);
+      return block && (block as any)._truncated;
+    });
+    if (truncatedCalls.length === 0) return 'proceed';
+
+    const names = truncatedCalls.map((tc: any) => tc.name).join(', ');
+    log.warn(`[MaxTokens] ${truncatedCalls.length} tool call(s) truncated: ${names} — asking model to retry`);
+    const assistantContent = response.content && response.content.length > 0
+      ? response.content
+      : [{ type: 'text', text: responseText || '' }];
+    s.messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
+    const errorResults = truncatedCalls.map((tc: any) => ({
+      type: 'tool_result',
+      tool_use_id: tc.id,
+      content: `[Error] This tool call was truncated by max_tokens — the content was cut off mid-generation. Write ONE file at a time. If a single file is very large (300+ lines), split it into 2 file_write calls: first write the top half, then append or write the bottom half.`,
+      is_error: true,
+    }));
+    s.messages.push(makeMessage('user', JSON.stringify(errorResults)));
+    return 'continue';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-iteration: Handle case where no tool calls were made (final response / retries)
+  // Returns string to return from loop, or null if iteration should continue (retry).
+  // ---------------------------------------------------------------------------
+  private async handleNoToolCalls(
+    s: LlmLoopState,
+    response: any,
+    responseText: string,
+    streamedFullText: string,
+    interceptor: StreamInterceptorState,
+    delayVisibleStream: boolean,
+    tools: ToolArray | [],
+    iteration: number,
+    totalStart: number,
+  ): Promise<string | null> {
+    if (delayVisibleStream && streamedFullText) {
+      this.handleStreamChunk(streamedFullText, interceptor);
+    }
+
+    // TASK CREATION RETRY
+    if (
+      iteration === 0 &&
+      s.toolCallCount === 0 &&
+      s.enriched.strategy.systemHint?.includes('task_create') &&
+      responseText &&
+      !responseText.includes('[Stopped]')
+    ) {
+      log.warn('[TaskRetry] LLM returned text instead of calling task_create — forcing retry');
+      const assistantContent = response.content && response.content.length > 0
+        ? response.content
+        : [{ type: 'text', text: responseText }];
+      s.messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
+      s.messages.push(makeMessage('user',
+        '[System] ERROR: You did NOT call the task_create tool. You wrote a text response instead. The task was NOT created. You MUST call the task_create tool NOW. Do not respond with text — use the tool.'
+      ));
+      if (s.toolExposureTier < 2) {
+        s.toolExposureTier = (s.toolExposureTier + 1) as 0 | 1 | 2;
+        log.warn(`[ToolExposure] Escalating tier to ${s.toolExposureTier} after task tool miss`);
+      }
+      this.emitStreamReset();
+      s.finalResponseParts.length = 0;
+      this.hasStreamedText = false;
+      return null; // continue
+    }
+
+    // CAPABILITY DENIAL RETRY
+    if (
+      iteration < this.limits.capabilityDenialMaxIteration &&
+      tools.length > 0 &&
+      responseText &&
+      CAPABILITY_DENIAL_RE.test(responseText)
+    ) {
+      log.warn(`[CapabilityDenial] Model falsely claimed it cannot do something — forcing retry (iteration=${iteration}, maxRetry=${this.limits.capabilityDenialMaxIteration})`);
+      const assistantContent = response.content && response.content.length > 0
+        ? response.content
+        : [{ type: 'text', text: responseText }];
+      s.messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
+      s.messages.push(makeMessage('user',
+        '[System] CORRECTION: Your previous response is WRONG. You DO have full browser control, local system access via shell_exec, and file system access. You are NOT a text-based assistant — you are an agent with tools. Review your available tools and USE THEM to fulfill the user\'s request. Do not apologize or ask clarifying questions — take action NOW.'
+      ));
+      if (s.toolExposureTier < 2) {
+        s.toolExposureTier = (s.toolExposureTier + 1) as 0 | 1 | 2;
+        log.warn(`[ToolExposure] Escalating tier to ${s.toolExposureTier} after capability denial`);
+      }
+      this.emitStreamReset();
+      s.finalResponseParts.length = 0;
+      this.hasStreamedText = false;
+      s.systemPrompt = s.standardStatic;
+      return null; // continue
+    }
+
+    if (s.enriched.intent === 'tools' && tools.length > 0 && s.toolExposureTier < 2 && !s.singlePassPageRead && !s.noPromptCacheMode) {
+      s.toolExposureTier = (s.toolExposureTier + 1) as 0 | 1 | 2;
+      log.warn(`[ToolExposure] Escalating tier to ${s.toolExposureTier} after no tool calls`);
+      s.messages.push(makeMessage(
+        'user',
+        '[SYSTEM: You returned text without calling tools. Call the most appropriate available tool(s) now and continue executing the task.]'
+      ));
+      this.emitStreamReset();
+      s.finalResponseParts.length = 0;
+      this.hasStreamedText = false;
+      return null; // continue
+    }
+
+    // Collect response text
+    if (streamedFullText) {
+      appendUniqueResponsePart(s.finalResponseParts, streamedFullText);
+    } else if (responseText) {
+      appendUniqueResponsePart(s.finalResponseParts, responseText);
+    }
+
+    // Check for continuation (max_tokens truncation)
+    const willContinue = response.stopReason === 'max_tokens' && s.continuationCount < MAX_FINAL_RESPONSE_CONTINUATIONS;
+    if (willContinue) {
+      s.continuationCount += 1;
+      const contContent = response.content && response.content.length > 0
+        ? response.content
+        : [{ type: 'text', text: '[Processing...]' }];
+      s.messages.push(makeMessage('assistant', JSON.stringify(contContent)));
+      s.messages.push(
+        makeMessage(
+          'user',
+          '[SYSTEM: Your previous response was cut off by a token limit. Continue exactly where you left off, with no repetition. Do not re-state what you already said. Finish all remaining required sections. Do NOT ask a new question or request more details.]'
+        )
+      );
+      this.emitThinking(`Continuing response (${s.continuationCount})...`);
+      return null; // continue
+    }
+
+    // Truly final response — finish any open HTML stream
+    await this.finishStream(interceptor);
+    if (streamedFullText) {
+      this.streamed = true;
+    }
+
+    this.stopHeartbeat();
+    this.emitThinking('');
+    const finalText = dedupeFinalResponseText(s.finalResponseParts.join('\n').trim());
+    this.emitToolActivitySummary(finalText);
+    const totalMs = performance.now() - totalStart; log.info(`Total wall time: ${totalMs.toFixed(0)}ms, iterations: ${iteration + 1}, toolCalls: ${s.toolCallCount}`); perfLog("tool-loop", "total-wall-time", totalMs, { iterations: iteration + 1, toolCalls: s.toolCallCount });
+    strategyCache.record(s.cacheKey, s.allToolNamesUsed, iteration + 1, totalMs, true, finalText);
+    this.emitToolLoopComplete(s.toolCallCount, totalMs, s.toolFailures);
+    return finalText;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-iteration: Execute tool calls and process their results
+  // ---------------------------------------------------------------------------
+  private async executeAndProcessToolResults(
+    s: LlmLoopState,
+    toolCalls: ToolCall[],
+    response: any,
+    responseText: string,
+    iteration: number,
+    totalStart: number,
+  ): Promise<void> {
+    this.hasStreamedText = false;
+    this.writeQueue = Promise.resolve();
+
+    // Guard: ensure assistant message always has non-empty content.
+    const assistantContent = response.content && response.content.length > 0
+      ? response.content
+      : [{ type: 'text', text: '[Processing...]' }];
+    s.messages.push(makeMessage('assistant', JSON.stringify(assistantContent)));
+
+    const toolResults: Array<{
+      type: 'tool_result';
+      tool_use_id: string;
+      content: string | Array<{ type: string;[key: string]: unknown }>;
+    }> = [];
+
+    // Build execution tasks, handling search dedup inline
+    const execTasks: ExecutionTask[] = [];
+    const currentAutonomyMode = (store.get('autonomyMode') as string) || 'guided';
+    for (const toolCall of toolCalls) {
+      if (
+        currentAutonomyMode !== 'unrestricted' &&
+        s.enriched.strategy.archetype === 'media-extract' &&
+        MEDIA_EXTRACT_FORBIDDEN_BROWSER_TOOLS.has(toolCall.name)
+      ) {
+        execTasks.push({
+          toolCall,
+          skip: 'Visual browser actions are disabled for media extraction. Use read/extract tools or yt-dlp.',
+        });
+        continue;
+      }
+      if (
+        currentAutonomyMode !== 'unrestricted' &&
+        toolCall.name === 'shell_exec' &&
+        s.enriched.strategy.archetype === 'media-extract'
+      ) {
+        const cmd = String(toolCall.input?.command || '');
+        if (MEDIA_EXTRACT_FORBIDDEN_SHELL_RE.test(cmd)) {
+          execTasks.push({
+            toolCall,
+            skip: 'Direct curl/ffmpeg/install/automation commands are disabled for media extraction. Use yt-dlp.',
+          });
+          continue;
+        }
+      }
+      if (SEARCH_TOOL_NAMES.has(toolCall.name)) {
+        const query = String(toolCall.input?.query || '');
+        if (query && isDuplicateSearch(toolCall.name, query, s.searchHistory)) {
+          execTasks.push({ toolCall, skip: 'You already searched for something very similar. Use your previous results.' });
+          continue;
+        }
+        if (query) {
+          const tokens = normalizeTokens(query);
+          s.searchHistory.push({
+            toolName: toolCall.name,
+            tokens,
+            signature: makeSearchSignature(tokens),
+            raw: query,
+          });
+        }
+      }
+      if (toolCall.name === 'create_document') {
+        this.documentProgressEnabled = true;
+        this.emitDocProgress({
+          stage: 'generating',
+          stageLabel: 'Writing content...',
+          stageNumber: 1,
+          totalStages: 5,
+        });
+        const llmMetrics = sumLlmStats(s.llmStatsByIteration);
+        execTasks.push({
+          toolCall,
+          localContext: {
+            conversationId: this.runContext?.conversationId,
+            messageId: this.runContext?.messageId,
+            llmMetrics,
+            onDocProgress: (event) => this.emitDocProgress(event),
+          },
+        });
+        continue;
+      }
+      execTasks.push({ toolCall });
+    }
+
+    // Execute all tool calls concurrently
+    const countableTools = execTasks.filter(t => t.toolCall.name !== 'sequential_thinking' && t.toolCall.name !== 'deep_research').length;
+    s.toolCallCount += countableTools;
+    for (const t of execTasks) {
+      if (!t.skip) s.allToolNamesUsed.push(t.toolCall.name);
+    }
+    if (execTasks.length > 0) {
+      this.emitThinking(generateThought(execTasks[0].toolCall.name, execTasks[0].toolCall.input));
+    }
+
+    this.currentPhase = 'tools-running';
+    const toolsStart = performance.now();
+    const results = await this.executeToolsParallel(execTasks);
+    const toolsBatchMs = performance.now() - toolsStart;
+    log.debug(`All tools (parallel): ${toolsBatchMs.toFixed(0)}ms`);
+    perfLog('tool-loop', `tools-batch-iter-${iteration + 1}`, toolsBatchMs, { count: toolCalls.length });
+
+    if (this.aborted) {
+      this.stopHeartbeat();
+      this.emitThinking('');
+      return;
+    }
+
+    // Process results and build tool_result messages
+    const resultMap = new Map(results.map((r) => [r.id, r.content]));
+    let errorNudge: string | null = null;
+    let hardFailuresThisIteration = 0;
+    for (const toolCall of toolCalls) {
+      const rawResult = resultMap.get(toolCall.id);
+      let resultContent = (rawResult && rawResult.trim() !== '') ? rawResult : 'Tool execution failed';
+      const recorded = this.activityLog.find((e) => e.id === toolCall.id);
+      if (recorded?.status === 'error' || recorded?.status === 'warning') {
+        if (recorded?.status === 'error') {
+          s.toolFailures += 1;
+          hardFailuresThisIteration += 1;
+        }
+
+        // Track repeated failures per tool+target to inject recovery guidance
+        const target = String(toolCall.input?.command || toolCall.input?.url || toolCall.input?.query || '').slice(0, 80);
+        const failKey = `${toolCall.name}:${target}`;
+        const existing = this.failureTracker.get(failKey);
+        const count = (existing?.count || 0) + 1;
+        this.failureTracker.set(failKey, { count, lastError: resultContent.slice(0, 200) });
+
+        if (count === 2) {
+          errorNudge = `[System] The tool "${toolCall.name}" has failed twice on a similar target. Consider a different approach — use a different tool, change the URL/command, or simplify the request.`;
+        } else if (count >= 3) {
+          errorNudge = `[System] "${toolCall.name}" has failed ${count} times on a similar target. This is likely a structural issue, not a transient one. STOP retrying the same approach. Try: (1) a completely different tool, (2) break the task into smaller steps, (3) verify the target exists first with a simpler check, or (4) report what you found so far and ask the user for guidance.`;
+        }
+      } else {
+        // Clear failure tracker on success for this tool
+        const target = String(toolCall.input?.command || toolCall.input?.url || toolCall.input?.query || '').slice(0, 80);
+        this.failureTracker.delete(`${toolCall.name}:${target}`);
+      }
+
+      if (
+        s.enriched.strategy.archetype === 'media-extract' &&
+        toolCall.name === 'shell_exec'
+      ) {
+        const cmd = String(toolCall.input?.command || '');
+        if (
+          !s.mediaExtractFallbackUsed &&
+          MEDIA_EXTRACT_CURL_FFMPEG_RE.test(cmd) &&
+          MEDIA_EXTRACT_CDN_DENY_RE.test(resultContent)
+        ) {
+          s.mediaExtractFallbackUsed = true;
+          if (s.mediaExtractUrl) {
+            const preExtractorMs = performance.now() - totalStart;
+            perfLog('media-extract', 'pre-extractor-delay', preExtractorMs, { tool: 'yt-dlp', fallback: true });
+            const safeCmd = buildYtDlpCommand(s.mediaExtractUrl, s.mediaExtractPreferredTool, s.mediaExtractOutputDir);
+            if (safeCmd) {
+              log.warn('[MediaExtract] CDN auth error detected — falling back to yt-dlp');
+              try {
+                const fallbackResult = await runYtDlpWithCookies(s.mediaExtractUrl, safeCmd);
+                const totalMs = performance.now() - totalStart;
+                perfLog('media-extract', 'fallback-total', totalMs, { tool: 'yt-dlp', success: true });
+                resultContent =
+                  `${resultContent}\n\n[Fast-path fallback via yt-dlp]\n${fallbackResult}`;
+              } catch (err: any) {
+                const totalMs = performance.now() - totalStart;
+                perfLog('media-extract', 'fallback-total', totalMs, { tool: 'yt-dlp', success: false });
+                log.warn(`[MediaExtract] yt-dlp fallback failed: ${err?.message}`);
+                s.mediaExtractAuthFallbackHint = true;
+                this.applyMediaExtractAuthFallbackHint(s);
+                resultContent =
+                  `${resultContent}\n\n[Fast-path fallback failed — use browser-auth capture to extract the media URL]`;
+              }
+            } else {
+              s.mediaExtractAuthFallbackHint = true;
+              this.applyMediaExtractAuthFallbackHint(s);
+              resultContent =
+                `${resultContent}\n\n[yt-dlp unavailable — use browser-auth capture to extract the media URL]`;
+            }
+          } else {
+            s.mediaExtractAuthFallbackHint = true;
+            this.applyMediaExtractAuthFallbackHint(s);
+            resultContent =
+              `${resultContent}\n\n[Media URL missing — use browser-auth capture to extract the media URL]`;
+          }
+        }
+      }
+
+      if (toolCall.name === 'create_document' && resultContent.startsWith('[Error creating document:')) {
+        this.emitDocProgress({
+          stage: 'error',
+          stageLabel: 'Document generation failed',
+          stageNumber: 5,
+          totalStages: 5,
+          error: resultContent.replace('[Error creating document:', '').replace(/\]$/, '').trim(),
+        });
+      }
+
+      if (s.singlePassPageRead && toolCall.name === 'browser_read_page') {
+        s.pageReadReadAttempts += 1;
+        if (/(?:\bunread\b|\binbox\b|\bfolder\b|\bmail\b|\bmessage\b)/i.test(resultContent)) {
+          s.pageReadEvidenceReady = true;
+        }
+      }
+
+      // Detect create_document tool results and emit IPC event
+      if (toolCall.name === 'create_document') {
+        try {
+          const docResult = JSON.parse(resultContent);
+          if (docResult.__clawdia_document__ && !this.emitter.isDestroyed()) {
+            const notifyStart = performance.now();
+            this.emitter.send(IPC_EVENTS.CHAT_DOCUMENT_CREATED, {
+              filePath: docResult.filePath,
+              filename: docResult.filename,
+              sizeBytes: docResult.sizeBytes,
+              format: docResult.format,
+            });
+            const notifyMs = performance.now() - notifyStart;
+            const timing = docResult.timing || {};
+            const totalMs = Number(timing.totalMs || 0) + notifyMs;
+            const llmMs = Number(timing.phase1LlmGenerationMs || 0);
+            const parseMs = Number(timing.phase2ContentParsingMs || 0);
+            const assemblyMs = Number(timing.phase3DocumentAssemblyMs || 0);
+            const writeMs = Number(timing.phase4FileWriteMs || 0);
+            const bottlenecks = [
+              { label: 'LLM generation', value: llmMs },
+              { label: 'Content parsing', value: parseMs },
+              { label: 'Document assembly', value: assemblyMs },
+              { label: 'File write', value: writeMs },
+              { label: 'Renderer notification', value: notifyMs },
+            ];
+            const bottleneck = bottlenecks.reduce((max, item) => (item.value > max.value ? item : max), bottlenecks[0]);
+            const bottleneckPct = totalMs > 0 ? (bottleneck.value / totalMs) * 100 : 0;
+            log.info(
+              `[DOC-TIMING] Document created: "${docResult.filename}"\n` +
+              `  Total: ${(totalMs / 1000).toFixed(2)}s\n` +
+              `  Phase 1 - LLM generation: ${(llmMs / 1000).toFixed(2)}s (${Number(timing.llmIterations || 0)} iterations, ${Number(timing.llmTokensIn || 0)} tokens in, ${Number(timing.llmTokensOut || 0)} tokens out)\n` +
+              `  Phase 2 - Content parsing: ${(parseMs / 1000).toFixed(2)}s\n` +
+              `  Phase 3 - Document assembly: ${(assemblyMs / 1000).toFixed(2)}s\n` +
+              `  Phase 4 - File write: ${(writeMs / 1000).toFixed(2)}s\n` +
+              `  Phase 5 - Renderer notification: ${(notifyMs / 1000).toFixed(2)}s\n` +
+              `  Bottleneck: ${bottleneck.label} (${bottleneckPct.toFixed(1)}%)`
+            );
+            this.emitDocProgress({
+              stage: 'complete',
+              stageLabel: 'Done',
+              stageNumber: 5,
+              totalStages: 5,
+              detail: docResult.filename,
+              filename: docResult.filename,
+              writeCompletedAtMs: Date.now(),
+            });
+          }
+        } catch {
+          // Non-JSON tool result (usually error text) — ignore.
+        }
+      }
+
+      // Detect image results (e.g. browser_screenshot) and build multi-part
+      // tool_result content with image + text blocks for the Anthropic API.
+      const imageContent = parseImageResult(resultContent);
+      if (imageContent) {
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: toolCall.id,
+          content: imageContent,
+        });
+      } else {
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: toolCall.id,
+          content: resultContent,
+        });
+      }
+    }
+
+    this.currentPhase = 'synthesizing';
+    this.emitThinking(generateSynthesisThought(s.toolCallCount));
+    // Guard: never push an empty tool_results array — would cause empty content error
+    if (toolResults.length > 0) {
+      s.messages.push(makeMessage('user', JSON.stringify(toolResults)));
+    } else {
+      log.warn('[SANITIZE] No tool results to push — adding placeholder');
+      s.messages.push(makeMessage('user', '[All tool results were empty]'));
+    }
+
+    // Inject error recovery nudge after tool results so the LLM sees it
+    if (errorNudge) {
+      log.info(`[ErrorRecovery] Injecting nudge: ${errorNudge.slice(0, 100)}`);
+      s.messages.push(makeMessage('user', errorNudge));
+    }
+
+    if (s.singlePassPageRead && (s.pageReadEvidenceReady || s.pageReadReadAttempts >= 1)) {
+      s.pageReadFinalizeQueued = true;
+      s.messages.push(makeMessage(
+        'user',
+        '[SYSTEM: Page read completed. Do NOT call more tools. Return the final answer based on the latest page content and clearly state what was found.'
+      ));
+    }
+
+    if (hardFailuresThisIteration > 0 && s.lockedToolNames && !s.toolsetUnlockedAfterFailure) {
+      s.lockedToolNames = null;
+      s.toolsetUnlockedAfterFailure = true;
+      if (s.toolExposureTier < 2) {
+        s.toolExposureTier = (s.toolExposureTier + 1) as 0 | 1 | 2;
+      }
+      log.warn('[ToolSetLock] Released locked toolset after hard failure to allow recovery.');
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2941,7 +3103,7 @@ export class ToolLoop {
       signal: this.abortController.signal,
       dynamicSystemPrompt: dynamicPrompt,
     });
-    return dedupeFinalResponseText(this.extractText(finalResponse).trim());
+    return cleanUserFacingResponse(dedupeFinalResponseText(this.extractText(finalResponse).trim()));
   }
 
   /**
