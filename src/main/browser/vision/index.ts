@@ -24,3 +24,34 @@ export {
   // Vision result cache management
   evictExpiredVisionCache,
 } from './domain-policy';
+
+export {
+  // Types
+  type VisionMediaType,
+  type VisionImageInput,
+  type DomVisionProbe,
+  type RoiRegion,
+  // Vision cache helpers
+  makeVisionCacheKey,
+  readVisionCache,
+  writeVisionCache,
+  // Fingerprinting
+  buildDomFingerprint,
+  buildImageFingerprint,
+  // Policy helpers
+  shouldPreferFullPage,
+  updateVisionDomainOutcome,
+  isDomProbeSufficient,
+  // DOM probing
+  buildDomVisionProbe,
+  // ROI region detection
+  detectRoiRegions,
+  // Screenshot capture
+  captureVisionInputs,
+  // LLM-based extraction
+  llmVisionExtractText,
+  normalizedTextLength,
+  resolveVisionExtraction,
+  llmExtract,
+  llmExtractFromText,
+} from './pipeline';
