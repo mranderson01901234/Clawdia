@@ -19,7 +19,7 @@
 import { AnthropicClient, type LLMClient } from '../client';
 import { GeminiClient } from '../gemini-client';
 import { store } from '../../store';
-import { DEFAULT_PROVIDER, resolveModelId, type LLMProvider } from '../../../shared/models';
+import { DEFAULT_PROVIDER, resolveModelId, getModelTier, type LLMProvider, type ModelTier } from '../../../shared/models';
 import { search, type ConsensusResult } from '../../search/backends';
 import { executeTool as executeBrowserTool } from '../../browser/tools';
 import { Message } from '../../../shared/types';
@@ -43,7 +43,7 @@ interface ResearchAngle {
 interface GatheredEvidence {
   angleId: string;
   question: string;
-  searchResults: Array<{ title: string; url: string; snippet: string }>;
+  searchResults: Array<{ title: string; url: string; snippet: string; date?: string }>;
   pageContent?: string;
   source: string;
 }
@@ -67,19 +67,60 @@ export interface DeepResearchInput {
 // CONSTANTS
 // ============================================================================
 
-const PLANNING_PROMPT = `You are a research planning assistant. Given a topic, break it into specific search angles that can be independently researched.
+function getResearchDateContext(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day} (current year: ${year})`;
+}
+
+/**
+ * Build the planning system prompt with the current date baked in.
+ * Exported for testability.
+ */
+export function buildPlanningSystemPrompt(): string {
+  const dateCtx = getResearchDateContext();
+  return `You are a research planning assistant. Given a topic, break it into specific search angles that can be independently researched.
+
+TODAY'S DATE: ${dateCtx}
+CURRENT YEAR: ${new Date().getFullYear()}
+IMPORTANT: Always include the current year in searchQuery for any time-sensitive angle. Never use years from before ${new Date().getFullYear()}.
 
 RULES:
 1. Generate 3-8 distinct angles depending on topic complexity
 2. Each angle should be independently searchable with a concise 2-6 word query
 3. Cover different facets: facts, comparisons, recent developments, expert opinions, technical details
 4. Prioritize by importance to answering the main question
-5. Return ONLY valid JSON, no markdown fences or preamble
+5. For any angle about pricing, versions, news, or current state — append the current year to searchQuery
+6. Return ONLY valid JSON, no markdown fences or preamble
+
+GOOD search queries (targeted, benchmark-specific):
+- "SWE-bench leaderboard ${new Date().getFullYear()}" (not "best coding LLM ${new Date().getFullYear()}")
+- "chatbot arena rankings February ${new Date().getFullYear()}" (not "best chat LLM")
+- "LLM coding benchmark results HumanEval SWE-bench ${new Date().getFullYear()}" (not "LLM performance")
+
+BAD search queries (too generic, will return thin results):
+- "best LLM ${new Date().getFullYear()}" — too broad, returns listicles
+- "LLM search performance" — no established benchmark for this
+- "top AI models" — returns marketing pages
+
+If a search angle is unlikely to have strong benchmark data, note this in the question field so the synthesizer knows to flag gaps.
 
 OUTPUT FORMAT:
 {"angles":[{"id":"a1","question":"...","searchQuery":"...","priority":"high|medium|low"}]}`;
+}
 
-const SYNTHESIS_PROMPT = `You are a research synthesis assistant. Given gathered evidence from multiple search angles, produce a comprehensive, well-organized summary with source citations.
+/**
+ * Build the synthesis system prompt with the current date baked in.
+ * Exported for testability.
+ */
+export function buildSynthesisSystemPrompt(): string {
+  const dateCtx = getResearchDateContext();
+  return `You are a research synthesis assistant. Given gathered evidence from multiple search angles, produce a comprehensive, well-organized summary with source citations.
+
+TODAY'S DATE: ${dateCtx}
+CURRENT YEAR: ${new Date().getFullYear()}
 
 RULES:
 1. Synthesize across all angles into a coherent narrative
@@ -88,7 +129,16 @@ RULES:
 4. Note any gaps in the evidence
 5. Be factual and specific — include numbers, dates, names where available
 6. Keep it under 2000 words unless the evidence warrants more
-7. Structure with clear sections but avoid excessive formatting`;
+7. Structure with clear sections but avoid excessive formatting
+8. Prioritize the most recent evidence first. If evidence is stale, explicitly say it is stale.
+9. Never present old projections (e.g., "2025 forecast") as current facts when today's date is later.
+10. If a claim is time-sensitive, include the exact source date next to the claim when available.
+11. NEVER invent model names, benchmark scores, or statistics not present in the evidence.
+12. If evidence is missing for a category, explicitly state "insufficient data found" rather than filling gaps.
+13. Distinguish between data found in sources vs. your own inference. Label inferences with [Inference].
+14. Every factual claim MUST include [Source: exact-url]. If you cannot cite a source for a claim, do not include the claim.
+15. If a search angle returned insufficient results, say so rather than generating a generic overview.`;
+}
 
 // ============================================================================
 // TOOL DEFINITION (for registration in tool-loop)
@@ -175,10 +225,20 @@ export async function executeDeepResearch(
     : ((store.get('anthropicApiKey') as string | undefined) || '').trim();
   if (!apiKey) return `Error: No ${provider} API key configured. Please set your API key in settings.`;
 
-  const subAgentModelId = resolveModelId('haiku', provider);
-  const subClient: LLMClient = provider === 'gemini'
-    ? new GeminiClient(apiKey, subAgentModelId)
-    : new AnthropicClient(apiKey, subAgentModelId);
+  // Planner: always Haiku (cheap, fast, good for query decomposition)
+  const plannerModelId = resolveModelId('haiku', provider);
+  const plannerClient: LLMClient = provider === 'gemini'
+    ? new GeminiClient(apiKey, plannerModelId)
+    : new AnthropicClient(apiKey, plannerModelId);
+
+  // Synthesizer: use the user's selected tier if Sonnet or above; fall back to Sonnet if on Haiku
+  const userModel = (store.get('selectedModel') as string) || '';
+  const userTier: ModelTier = getModelTier(userModel);
+  const synthTier: ModelTier = userTier === 'haiku' ? 'sonnet' : userTier;
+  const synthesizerModelId = resolveModelId(synthTier, provider);
+  const synthesizerClient: LLMClient = provider === 'gemini'
+    ? new GeminiClient(apiKey, synthesizerModelId)
+    : new AnthropicClient(apiKey, synthesizerModelId);
 
   try {
     // ---- PHASE 1: PLAN ----
@@ -188,7 +248,7 @@ export async function executeDeepResearch(
       elapsedMs: performance.now() - startTime,
     });
 
-    const angles = await planResearchAngles(subClient, topic, maxAngles);
+    const angles = await planResearchAngles(plannerClient, topic, maxAngles);
     log.info(`[DeepResearch] Planned ${angles.length} angles in ${(performance.now() - startTime).toFixed(0)}ms`);
 
     // ---- PHASE 2: SEARCH (parallel) ----
@@ -236,7 +296,7 @@ export async function executeDeepResearch(
       elapsedMs: performance.now() - startTime,
     });
 
-    const synthesis = await synthesizeEvidence(subClient, topic, evidence);
+    const synthesis = await synthesizeEvidence(synthesizerClient, topic, evidence);
     const totalMs = performance.now() - startTime;
 
     log.info(`[DeepResearch] Complete in ${totalMs.toFixed(0)}ms (${angles.length} angles, ${evidence.length} evidence bundles)`);
@@ -250,7 +310,7 @@ export async function executeDeepResearch(
     });
 
     // Return formatted result for the main LLM to use
-    const stats = `\n\n---\n_Research stats: ${angles.length} angles, ${evidence.filter(e => e.searchResults.length > 0).length} with results, ${evidence.filter(e => e.pageContent).length} pages read, ${(totalMs / 1000).toFixed(1)}s total, model: ${subAgentModelId}_`;
+    const stats = `\n\n---\n_Research stats: ${angles.length} angles, ${evidence.filter(e => e.searchResults.length > 0).length} with results, ${evidence.filter(e => e.pageContent).length} pages read, ${(totalMs / 1000).toFixed(1)}s total, planner: ${plannerModelId}, synthesizer: ${synthesizerModelId}_`;
     return synthesis + stats;
   } catch (err: any) {
     const totalMs = performance.now() - startTime;
@@ -277,13 +337,17 @@ async function planResearchAngles(
     {
       id: randomUUID(),
       role: 'user',
-      content: `Research topic: "${topic}"\n\nGenerate ${maxAngles} search angles. Return ONLY JSON.`,
+      content: `Research topic: "${topic}"
+Current date: ${getResearchDateContext()}
+
+Generate ${maxAngles} search angles. For time-sensitive angles, include the current year in searchQuery.
+Return ONLY JSON.`,
       createdAt: new Date().toISOString(),
     },
   ];
 
   try {
-    const response = await client.chat(messages, [], PLANNING_PROMPT);
+    const response = await client.chat(messages, [], buildPlanningSystemPrompt());
     const text = response.content
       .filter((b: any) => b.type === 'text')
       .map((b: any) => b.text)
@@ -307,7 +371,7 @@ async function planResearchAngles(
     log.warn(`[DeepResearch] Planning failed, using fallback decomposition: ${err?.message}`);
     return [
       { id: 'a1', question: topic, searchQuery: topic, priority: 'high' },
-      { id: 'a2', question: `${topic} latest developments`, searchQuery: `${topic} latest 2025 2026`, priority: 'medium' },
+      { id: 'a2', question: `${topic} latest developments`, searchQuery: `${topic} latest ${new Date().getFullYear()}`, priority: 'medium' },
       { id: 'a3', question: `${topic} comparisons and alternatives`, searchQuery: `${topic} vs alternatives comparison`, priority: 'medium' },
     ];
   }
@@ -327,6 +391,7 @@ async function searchAngle(angle: ResearchAngle): Promise<GatheredEvidence> {
         title: r.title,
         url: r.url,
         snippet: r.snippet,
+        date: r.date,
       })),
       source: result.source,
     };
@@ -410,7 +475,8 @@ async function synthesizeEvidence(
     if (ev.searchResults.length > 0) {
       part += 'Search results:\n';
       for (const r of ev.searchResults) {
-        part += `- [${r.title}](${r.url}): ${r.snippet}\n`;
+        const dateSuffix = r.date ? ` (date: ${r.date})` : '';
+        part += `- [${r.title}](${r.url})${dateSuffix}: ${r.snippet}\n`;
       }
     }
 
@@ -436,13 +502,20 @@ async function synthesizeEvidence(
     {
       id: randomUUID(),
       role: 'user',
-      content: `Original research question: "${topic}"\n\nGathered evidence:\n\n${evidenceContext}\n\nSynthesize this into a comprehensive research summary.`,
+      content: `Original research question: "${topic}"
+Current date context: ${getResearchDateContext()}
+
+Gathered evidence:
+
+${evidenceContext}
+
+Synthesize this into a comprehensive research summary. Prioritize up-to-date facts and clearly label stale information.`,
       createdAt: new Date().toISOString(),
     },
   ];
 
   try {
-    const response = await client.chat(messages, [], SYNTHESIS_PROMPT);
+    const response = await client.chat(messages, [], buildSynthesisSystemPrompt());
     const text = response.content
       .filter((b: any) => b.type === 'text')
       .map((b: any) => b.text)
