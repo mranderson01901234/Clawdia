@@ -71,6 +71,13 @@ import {
   getBrowserViewSnapshot,
   getBrowserViewMeta,
 } from './helpers';
+import {
+  toolClick,
+  tryClickRef,
+  isPlatformWithFallback,
+  focusPlatformComposer,
+  type ClickToolDeps,
+} from './actions';
 
 const toolsLog = createLogger('browser-tools');
 
@@ -450,65 +457,6 @@ async function llmExtractFromText(
   extraInstructions?: string,
 ): Promise<Record<string, unknown>> {
   return _llmExtractFromTextRaw(sourceText, schema, getSharedClient, extraInstructions);
-}
-
-async function toolClickInBrowserView(ref: string, x?: unknown, y?: unknown, selector?: unknown): Promise<string> {
-  const payload = {
-    ref: typeof ref === 'string' ? ref.trim() : '',
-    selector: typeof selector === 'string' ? selector.trim() : '',
-    x: typeof x === 'number' ? x : null,
-    y: typeof y === 'number' ? y : null,
-  };
-
-  const result = await executeInBrowserView<Record<string, unknown>>(`(() => {
-    const p = ${JSON.stringify(payload)};
-    const clickEl = (el) => {
-      if (!el) return false;
-      try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
-      try { el.click(); } catch {}
-      try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); } catch {}
-      return true;
-    };
-    const textOf = (el) => {
-      const own = (el.innerText || el.textContent || '').trim();
-      const aria = (el.getAttribute?.('aria-label') || '').trim();
-      const value = (el.value || '').trim();
-      return (own || aria || value || '').toLowerCase();
-    };
-    const targetUrl = location.href || 'about:blank';
-    const targetTitle = document.title || '';
-
-    if (Number.isFinite(p.x) && Number.isFinite(p.y)) {
-      const el = document.elementFromPoint(p.x, p.y);
-      if (!el) return { ok: false, message: 'No element found at the provided coordinates.' };
-      clickEl(el);
-      return { ok: true, label: 'coordinates (' + p.x + ', ' + p.y + ')', url: targetUrl, title: targetTitle };
-    }
-
-    if (p.selector) {
-      const el = document.querySelector(p.selector);
-      if (!el) return { ok: false, message: 'No element matched selector "' + p.selector + '".' };
-      clickEl(el);
-      return { ok: true, label: 'selector "' + p.selector + '"', url: targetUrl, title: targetTitle };
-    }
-
-    if (p.ref) {
-      const needle = String(p.ref).toLowerCase();
-      const candidates = Array.from(document.querySelectorAll('button, a, [role="button"], [role="link"], input[type="button"], input[type="submit"], summary'));
-      const match = candidates.find((el) => textOf(el).includes(needle));
-      if (!match) return { ok: false, message: 'Could not find element matching "' + p.ref + '".' };
-      clickEl(match);
-      return { ok: true, label: '"' + p.ref + '"', url: targetUrl, title: targetTitle };
-    }
-
-    return { ok: false, message: 'No click target specified. Provide ref, selector, or x+y coordinates.' };
-  })()`);
-
-  if (!result) return 'No active page.';
-  if (result.ok) {
-    return `Clicked ${String(result.label || 'target')}. → ${String(result.title || '')} (${String(result.url || 'about:blank')})`;
-  }
-  return String(result.message || 'Failed to click target.');
 }
 
 async function toolTypeInBrowserView(text: string, ref: unknown, pressEnter: boolean): Promise<string> {
@@ -970,7 +918,7 @@ export async function executeTool(name: string, input: any, overridePage?: Page 
       case 'browser_action_map':
         result = await toolActionMap(input?.max_items); break;
       case 'browser_click':
-        result = await toolClick(String(input?.ref || ''), input?.x, input?.y, input?.selector); break;
+        result = await toolClick(String(input?.ref || ''), clickDeps, input?.x, input?.y, input?.selector); break;
       case 'browser_type':
         result = await toolType(String(input?.text || ''), input?.ref, Boolean(input?.pressEnter)); break;
       case 'browser_scroll':
@@ -1197,348 +1145,12 @@ async function toolReadPage(url?: unknown): Promise<string> {
   return getPageSnapshot(page);
 }
 
-async function tryClickRef(page: Page, ref: string): Promise<boolean> {
-  const locators = [
-    page.getByRole('button', { name: ref, exact: false }).first(),
-    page.getByRole('link', { name: ref, exact: false }).first(),
-    page.getByRole('menuitem', { name: ref, exact: false }).first(),
-    page.getByText(ref, { exact: false }).first(),
-  ];
-
-  for (const locator of locators) {
-    try {
-      await locator.scrollIntoViewIfNeeded({ timeout: 2000 });
-      await locator.click({ timeout: 4000 });
-      return true;
-    } catch {
-      // Try the next semantic locator.
-    }
-  }
-  return false;
-}
-
-function isTwitterUrl(url: string): boolean {
-  try {
-    const host = new URL(url).hostname.replace(/^www\./, '');
-    return host === 'x.com' || host === 'twitter.com';
-  } catch {
-    return false;
-  }
-}
-
-async function tryClickLocators(locators: Array<ReturnType<Page['locator']> | ReturnType<Page['getByRole']>>): Promise<boolean> {
-  for (const locator of locators) {
-    try {
-      await locator.scrollIntoViewIfNeeded({ timeout: 1500 });
-      await locator.click({ timeout: 3000 });
-      return true;
-    } catch {
-      // Try the next fallback locator.
-    }
-  }
-  return false;
-}
-
-async function tryTwitterClickFallback(page: Page, ref: string): Promise<boolean> {
-  const normalized = ref.trim().toLowerCase();
-
-  // Open/focus composer from the home timeline in a resilient way.
-  if (normalized.includes('what') || normalized.includes('happening') || normalized === 'compose') {
-    return tryClickLocators([
-      page.locator('[data-testid="tweetTextarea_0"]').first(),
-      page.locator('[data-testid="SideNav_NewTweet_Button"]').first(),
-      page.locator('[role="textbox"][contenteditable="true"]').first(),
-      page.getByRole('textbox', { name: /post text/i }).first(),
-      page.getByRole('textbox').first(),
-    ]);
-  }
-
-  // Submit post across timeline/modal variants.
-  if (normalized === 'post' || normalized === 'tweet') {
-    return tryClickLocators([
-      page.locator('[data-testid="tweetButtonInline"]').first(),
-      page.locator('[data-testid="tweetButton"]').first(),
-      page.getByRole('button', { name: /^post$/i }).first(),
-      page.getByRole('button', { name: /^tweet$/i }).first(),
-    ]);
-  }
-
-  // Reply button variants.
-  if (normalized === 'reply') {
-    return tryClickLocators([
-      page.locator('[data-testid="tweetButton"]').first(),
-      page.getByRole('button', { name: /^reply$/i }).first(),
-    ]);
-  }
-
-  return false;
-}
-
-async function focusTwitterComposer(page: Page): Promise<boolean> {
-  return tryClickLocators([
-    page.locator('[data-testid="tweetTextarea_0"]').first(),
-    page.locator('[role="textbox"][contenteditable="true"]').first(),
-    page.getByRole('textbox', { name: /post text/i }).first(),
-    page.getByRole('textbox').first(),
-  ]);
-}
-
-type ActionMapElement = {
-  role?: string;
-  name?: string;
-  text?: string;
-  x?: number;
-  y?: number;
-  width?: number;
-  height?: number;
-  in_viewport?: boolean;
-  disabled?: boolean;
+// Click helper deps — injected into toolClick from the dispatcher.
+const clickDeps: ClickToolDeps = {
+  actionMapFn: (maxItems: unknown) => toolActionMap(maxItems),
+  screenshotFn: () => toolScreenshot(),
 };
 
-function normalizeClickText(value: string): string {
-  return value.toLowerCase().replace(/\s+/g, ' ').trim();
-}
-
-function isAmbiguousClickRef(ref: string): boolean {
-  const v = normalizeClickText(ref);
-  if (!v) return true;
-  if (v.length <= 14) return true;
-  if (v.split(' ').length <= 3) return true;
-  return /\b(first|last|next|previous|open|delete|remove|email|message|item|button|icon|menu|that|this|here|more)\b/i.test(v);
-}
-
-function scoreActionMapCandidate(el: ActionMapElement, ref: string): number {
-  const target = normalizeClickText(ref);
-  if (!target) return 0;
-  const hay = normalizeClickText([el.name || '', el.text || ''].join(' '));
-  if (!hay) return 0;
-  let score = 0;
-  if (hay === target) score += 100;
-  if (hay.includes(target)) score += 70;
-  const targetTokens = target.split(' ').filter(Boolean);
-  const hayTokens = new Set(hay.split(' ').filter(Boolean));
-  const overlap = targetTokens.filter((t) => hayTokens.has(t)).length;
-  score += overlap * 12;
-  if (el.in_viewport) score += 10;
-  if (el.disabled) score -= 80;
-  if ((el.role || '').toLowerCase().includes('button')) score += 6;
-  if ((el.role || '').toLowerCase().includes('link')) score += 4;
-  return score;
-}
-
-async function clickFromActionMap(page: Page, ref: string, maxItems: number = 120): Promise<{
-  clicked: boolean;
-  label?: string;
-  coordinates?: string;
-  reason?: string;
-}> {
-  try {
-    const mapRaw = await toolActionMap(maxItems);
-    const parsed = JSON.parse(mapRaw) as { elements?: ActionMapElement[] };
-    const elements = Array.isArray(parsed?.elements) ? parsed.elements : [];
-    if (elements.length === 0) {
-      return { clicked: false, reason: 'action-map-empty' };
-    }
-    const scored = elements
-      .map((el) => ({ el, score: scoreActionMapCandidate(el, ref) }))
-      .filter((row) => row.score > 0)
-      .sort((a, b) => b.score - a.score);
-    const best = scored[0]?.el;
-    if (!best) return { clicked: false, reason: 'action-map-no-match' };
-    if (
-      typeof best.x !== 'number' || typeof best.y !== 'number' ||
-      typeof best.width !== 'number' || typeof best.height !== 'number'
-    ) {
-      return { clicked: false, reason: 'action-map-invalid-box' };
-    }
-    const cx = Math.round(best.x + Math.max(1, best.width) / 2);
-    const cy = Math.round(best.y + Math.max(1, best.height) / 2);
-    await page.mouse.click(cx, cy);
-    const label = best.name || best.text || ref;
-    return {
-      clicked: true,
-      label: `action_map "${label}" @ (${cx}, ${cy})`,
-      coordinates: `${cx},${cy}`,
-    };
-  } catch {
-    return { clicked: false, reason: 'action-map-error' };
-  }
-}
-
-async function toolClick(ref: string, x?: unknown, y?: unknown, selector?: unknown): Promise<string> {
-  const page = getActiveOrCreatePage();
-  if (!page) return toolClickInBrowserView(ref, x, y, selector);
-
-  let clicked = false;
-  let clickLabel = '';
-  let usedMethod = '';
-  let usedSelector: string | undefined;
-  let usedCoordinates: string | undefined;
-  const targetRef = typeof ref === 'string' ? ref.trim() : '';
-
-  let hostname = '';
-  try {
-    hostname = new URL(page.url()).hostname.replace('www.', '');
-  } catch {
-    hostname = '';
-  }
-
-  // If we know a working approach for this action, try it first.
-  if (siteKnowledge && targetRef && !selector && typeof x !== 'number' && typeof y !== 'number' && hostname) {
-    const known = siteKnowledge.getKnownApproach(hostname, 'click', targetRef);
-    if (known) {
-      if (known.working_method === 'selector' && known.working_selector) {
-        selector = known.working_selector;
-        console.log(`[Learning] Using learned selector for "${targetRef}" on ${hostname}: ${selector}`);
-      } else if (known.working_method === 'coordinates' && known.working_coordinates) {
-        const [cx, cy] = known.working_coordinates.split(',').map(Number);
-        if (Number.isFinite(cx) && Number.isFinite(cy)) {
-          x = cx;
-          y = cy;
-          console.log(`[Learning] Using learned coordinates for "${targetRef}" on ${hostname}: ${x},${y}`);
-        }
-      }
-    }
-  }
-
-  // Strategy 1: Coordinate-based click (from screenshot)
-  if (typeof x === 'number' && typeof y === 'number') {
-    try {
-      await page.mouse.click(x, y);
-      clicked = true;
-      clickLabel = `coordinates (${x}, ${y})`;
-      usedMethod = 'coordinates';
-      usedCoordinates = `${x},${y}`;
-    } catch (err: any) {
-      return `Failed to click at (${x}, ${y}): ${err?.message || 'unknown error'}`;
-    }
-  }
-
-  // Strategy 2: CSS selector click
-  if (!clicked && typeof selector === 'string' && selector.trim()) {
-    try {
-      const locator = page.locator(selector.trim()).first();
-      await locator.scrollIntoViewIfNeeded({ timeout: 2000 });
-      await locator.click({ timeout: 4000 });
-      clicked = true;
-      clickLabel = `selector "${selector}"`;
-      usedMethod = 'selector';
-      usedSelector = selector.trim();
-    } catch {
-      // Fall through to text-based matching
-    }
-  }
-
-  // Strategy 3: Text/accessible name click (original behavior)
-  if (!clicked && ref.trim()) {
-    // On ambiguous refs, map actionable elements first and click by center-point
-    // before trying text-only matching.
-    if (!selector && typeof x !== 'number' && typeof y !== 'number' && isAmbiguousClickRef(ref)) {
-      const mapped = await clickFromActionMap(page, ref);
-      if (mapped.clicked) {
-        clicked = true;
-        clickLabel = mapped.label || `"${ref}"`;
-        usedMethod = 'action_map';
-        usedCoordinates = mapped.coordinates;
-      }
-    }
-  }
-
-  if (!clicked && ref.trim()) {
-    clicked = await tryClickRef(page, ref);
-    if (!clicked && isTwitterUrl(page.url())) {
-      clicked = await tryTwitterClickFallback(page, ref);
-    }
-    clickLabel = `"${ref}"`;
-    if (clicked) {
-      usedMethod = 'ref';
-    }
-  }
-
-  if (!clicked) {
-    if (ref.trim()) {
-      // Automatic fallback chain: action_map -> screenshot -> coordinate click
-      // This improves reliability on dense/icon-heavy UIs.
-      if (!selector && typeof x !== 'number' && typeof y !== 'number') {
-        const mappedRetry = await clickFromActionMap(page, ref, 160);
-        if (mappedRetry.clicked) {
-          await page.waitForLoadState('domcontentloaded', { timeout: 800 }).catch(() => null);
-          const title = await page.title().catch(() => '');
-          return `Clicked ${mappedRetry.label}. → ${title} (${page.url()})`;
-        }
-      }
-      // Auto-screenshot to save a round trip — LLM can click by coordinates directly
-      try {
-        const screenshot = await toolScreenshot();
-        const parsed = JSON.parse(screenshot);
-        if (hostname && siteKnowledge) {
-          siteKnowledge.recordOutcome({
-            hostname,
-            action: 'click',
-            targetRef: targetRef,
-            success: false,
-            method: typeof selector === 'string' && selector.trim() ? 'selector' : 'ref',
-          });
-        }
-        return JSON.stringify({
-          __clawdia_image_result__: true,
-          image_base64: parsed.image_base64,
-          media_type: 'image/jpeg',
-          text: `Could not click "${ref}". Here is the current page — use x,y coordinates to click the element.`,
-        });
-      } catch {
-        if (hostname && siteKnowledge) {
-          siteKnowledge.recordOutcome({
-            hostname,
-            action: 'click',
-            targetRef: targetRef,
-            success: false,
-            method: typeof selector === 'string' && selector.trim() ? 'selector' : 'ref',
-          });
-        }
-        return `Could not click "${ref}". Try browser_screenshot to see the page, then click with x/y coordinates.`;
-      }
-    }
-    if (hostname && siteKnowledge) {
-      siteKnowledge.recordOutcome({
-        hostname,
-        action: 'click',
-        targetRef: targetRef || (typeof selector === 'string' ? selector : ''),
-        success: false,
-        method: typeof selector === 'string' && selector.trim() ? 'selector' : 'unknown',
-      });
-    }
-    return 'No click target specified. Provide ref (text), x+y (coordinates), or selector (CSS).';
-  }
-
-  // Event-driven stabilization — wait for any SPA navigation the click might trigger.
-  // Do NOT call dismissPopups here: clicks are in-page interactions, not navigations.
-  await page.waitForLoadState('domcontentloaded', { timeout: 800 }).catch(() => null);
-  const title = await page.title().catch(() => '');
-
-  if (hostname && siteKnowledge) {
-    const attemptedMethod =
-      usedMethod ||
-      (typeof x === 'number' && typeof y === 'number'
-        ? 'coordinates'
-        : typeof selector === 'string' && selector.trim()
-        ? 'selector'
-        : targetRef
-        ? 'ref'
-        : 'unknown');
-    siteKnowledge.recordOutcome({
-      hostname,
-      action: 'click',
-      targetRef: targetRef || (typeof selector === 'string' ? selector : ''),
-      success: true,
-      method: attemptedMethod,
-      selector: usedSelector,
-      coordinates: usedCoordinates,
-    });
-  }
-
-  return `Clicked ${clickLabel}. → ${title} (${page.url()})`;
-}
 
 async function toolType(text: string, ref: unknown, pressEnter: boolean): Promise<string> {
   if (!text) return 'Missing text.';
@@ -1593,15 +1205,15 @@ async function toolType(text: string, ref: unknown, pressEnter: boolean): Promis
         }
       }
 
-      if (!filled && isTwitterUrl(page.url())) {
-        const focused = await focusTwitterComposer(page);
+      if (!filled && isPlatformWithFallback(page.url())) {
+        const focused = await focusPlatformComposer(page);
         if (focused) {
           await page.keyboard.type(text, { delay: 8 });
           if (pressEnter) {
             await page.keyboard.press('Enter');
           }
           filled = true;
-          usedMethod = 'twitter-composer';
+          usedMethod = 'platform-composer';
         }
       }
 
@@ -1618,8 +1230,8 @@ async function toolType(text: string, ref: unknown, pressEnter: boolean): Promis
         return `Could not find input "${key}".`;
       }
     } else {
-      if (isTwitterUrl(page.url())) {
-        await focusTwitterComposer(page).catch(() => false);
+      if (isPlatformWithFallback(page.url())) {
+        await focusPlatformComposer(page).catch(() => false);
       }
       await page.keyboard.type(text, { delay: 8 });
       if (pressEnter) {
@@ -3174,7 +2786,7 @@ async function toolInteract(
     try {
       switch (step.action) {
         case 'click':
-          result = await toolClick(step.ref || '', step.x, step.y, step.selector);
+          result = await toolClick(step.ref || '', clickDeps, step.x, step.y, step.selector);
           break;
         case 'type':
           result = await toolType(step.text || '', step.ref, Boolean(step.enter));
