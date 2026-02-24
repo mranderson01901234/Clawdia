@@ -28,6 +28,7 @@ export type ArchetypeId =
   | 'multi-page'
   | 'doc-create'
   | 'site-interact'
+  | 'deep-research'
   | 'unknown';
 
 export type ExecutionTier =
@@ -57,6 +58,9 @@ export interface TaskStrategy {
 export interface SignalSet {
   hasUrl: boolean;
   urls: string[];
+  hasExplicitUrl: boolean;
+  contextUrl: string | null;
+  referencesCurrentContext: boolean;
   urlHost: string | null;
   urlCount: number;
   actionVerbs: Set<string>;
@@ -170,17 +174,26 @@ export function extractSignals(message: string, currentUrl?: string): SignalSet 
 
   // URLs
   const urls = (message.match(URL_RE) || []) as string[];
+  const explicitUrls = [...urls];
   const domainHits = (message.match(DOMAIN_RE) || []) as string[];
   if (domainHits.length > 0 && !EMAIL_RE.test(message)) {
     for (const hit of domainHits) {
       if (urls.some((u) => u.includes(hit))) continue;
       urls.push(`https://${hit}`);
+      explicitUrls.push(`https://${hit}`);
     }
   }
-  if (urls.length === 0 && currentUrl) {
+  const hasExplicitUrl = explicitUrls.length > 0;
+  const referencesCurrentContext = /\b(this\s+(?:page|site|tab|window)|current\s+(?:page|site|tab|window)|here|above)\b/i.test(message);
+  if (hasExplicitUrl) {
+    // Keep scoring deterministic to the user-provided target.
+    urls.splice(0, urls.length, explicitUrls[0]);
+  } else if (currentUrl && referencesCurrentContext) {
+    // Only inherit active tab URL when the prompt clearly refers to it.
     urls.push(currentUrl);
   }
   const hasUrl = urls.length > 0;
+  const contextUrl = hasExplicitUrl ? null : (currentUrl || null);
   const urlHost = hasUrl ? extractHost(urls[0]) : null;
   let urlPath: string | null = null;
   if (hasUrl) {
@@ -239,6 +252,9 @@ export function extractSignals(message: string, currentUrl?: string): SignalSet 
   return {
     hasUrl,
     urls,
+    hasExplicitUrl,
+    contextUrl,
+    referencesCurrentContext,
     urlHost,
     urlCount: urls.length,
     actionVerbs,
@@ -331,11 +347,14 @@ function scorePageRead(s: SignalSet): ArchetypeScore {
   const readVerbs = new Set(['read', 'summarize', 'extract', 'check']);
   const hasReadVerb = [...s.actionVerbs].some((v) => readVerbs.has(v));
 
-  if (s.hasUrl && hasReadVerb && !s.actionVerbs.has('download')) {
+  const pageReadEligible =
+    s.hasExplicitUrl || (s.hasUrl && s.referencesCurrentContext);
+
+  if (pageReadEligible && hasReadVerb && !s.actionVerbs.has('download')) {
     score = 0.85;
-  } else if (s.hasUrl && s.knownHostArchetype === 'page-read') {
+  } else if (pageReadEligible && s.knownHostArchetype === 'page-read') {
     score = 0.7;
-  } else if (s.hasUrl && s.actionVerbs.size === 0) {
+  } else if (pageReadEligible && s.actionVerbs.size === 0) {
     // Just a URL with no verbs — likely wants to read it
     score = 0.6;
   }
@@ -443,6 +462,45 @@ function scoreSiteInteract(s: SignalSet): ArchetypeScore {
   return { archetype: 'site-interact', score, params };
 }
 
+function scoreDeepResearch(s: SignalSet): ArchetypeScore {
+  let score = 0;
+  const params: Record<string, string> = {};
+
+  const msg = [...s.words].join(' ');
+
+  // High signals: explicit comparison/ranking language
+  const highSignals = /\b(best|top\s+\d+|compare|vs|versus|benchmark|which\s+is\s+better|pros\s+and\s+cons)\b/i;
+  // Medium signals: recommendation/overview language
+  const mediumSignals = /\b(recommend|recommendation|review|overview)\b/i;
+
+  // Detect implicit questions (starts with question word) even without trailing '?'
+  const hasImplicitQuestion = s.hasQuestion || /\b(what|which|how|who|where|when|why)\b/i.test(msg);
+
+  if (highSignals.test(msg) && hasImplicitQuestion) {
+    score = 0.85;
+  } else if (highSignals.test(msg)) {
+    score = 0.75;
+  } else if (mediumSignals.test(msg) && hasImplicitQuestion) {
+    score = 0.65;
+  } else if (mediumSignals.test(msg)) {
+    score = 0.55;
+  }
+
+  // Negative signal: explicit URLs present — this is a URL-specific comparison,
+  // not an open-ended research question. Route to multi-page instead.
+  if (s.hasExplicitUrl) {
+    score -= 0.3;
+  }
+
+  // Downweight if file path present
+  if (s.hasFilePath) score *= 0.3;
+
+  // Floor at 0
+  if (score < 0) score = 0;
+
+  return { archetype: 'deep-research', score, params };
+}
+
 // ---------------------------------------------------------------------------
 // Strategy builder
 // ---------------------------------------------------------------------------
@@ -457,6 +515,7 @@ const ARCHETYPE_SCORERS: Array<(s: SignalSet) => ArchetypeScore> = [
   scoreMultiPage,
   scoreDocCreate,
   scoreSiteInteract,
+  scoreDeepResearch,
 ];
 
 function buildSystemHint(archetype: ArchetypeId, params: Record<string, string>): string {
@@ -479,6 +538,8 @@ function buildSystemHint(archetype: ArchetypeId, params: Record<string, string>)
       return 'Task: document creation. Use create_document tool with appropriate format and content.';
     case 'site-interact':
       return `Task: interactive site action. Navigate to ${params.url || 'the URL'} with browser_navigate, then use browser_click/browser_type to interact.`;
+    case 'deep-research':
+      return 'Task: comprehensive comparison/ranking research. Use deep_research tool for multi-source synthesis with citations. Do NOT use browser_search for this — it produces thin results for complex comparisons.';
     default:
       return '';
   }
@@ -510,6 +571,8 @@ function buildSteps(archetype: ArchetypeId): ToolStep[] {
         { tool: 'browser_navigate', hint: 'go to URL' },
         { tool: 'browser_click', hint: 'interact' },
       ];
+    case 'deep-research':
+      return [{ tool: 'deep_research', hint: 'multi-source comparison' }];
     default:
       return [];
   }
@@ -526,6 +589,10 @@ function determineTier(archetype: ArchetypeId, signals: SignalSet): ExecutionTie
   }
 
   if (archetype === 'web-search' || archetype === 'news-lookup' || archetype === 'shopping') {
+    return 'api-only';
+  }
+
+  if (archetype === 'deep-research') {
     return 'api-only';
   }
 
