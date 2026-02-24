@@ -1,7 +1,6 @@
 import { randomUUID } from 'crypto';
 import { ipcMain } from 'electron';
 import { homedir } from 'os';
-import * as fs from 'fs/promises';
 import * as path from 'path';
 import type { Page } from 'playwright';
 import type { LLMClient } from './client';
@@ -26,12 +25,17 @@ import { LOCAL_TOOL_DEFINITIONS, executeLocalTool, type LocalToolExecutionContex
 import { generateSynthesisThought, generateThought } from './thought-generator';
 import { classifyIntent, classifyToolClass, classifyEnriched, type ToolClass } from './intent-router';
 import { strategyCache, type CacheKey } from './strategy-cache';
-import { isToolAvailable } from './tool-bootstrap';
 import { shouldAuthorize, classifyAction } from '../autonomy-gate';
 import { ApprovalDecision, ApprovalRequest } from '../../shared/autonomy';
 import { appendAuditEvent } from '../audit/audit-store';
 import { redactCommand, redactUrl } from '../../shared/audit-types';
 import { validateAndBuild, FAST_PATH_ENTRIES, findFastPathEntryForUrl } from './fast-path-gate';
+import {
+  resolveOutputDir,
+  isBareHostUrl,
+  buildYtDlpCommand,
+  runYtDlpWithCookies,
+} from './fast-path-executors';
 import { buildStrategyHintBlock } from './system-prompt';
 import {
   SEQUENTIAL_THINKING_TOOL_DEFINITION,
@@ -66,7 +70,6 @@ import {
   isSessionInvalidated,
   clearSessionInvalidated,
   getActiveTabUrl,
-  exportCookiesForUrl,
   getBrowserStatus,
 } from '../browser/manager';
 import { createTaskContext } from '../tasks/task-browser';
@@ -289,56 +292,6 @@ function filterToolsForBrowserHealth(tools: typeof ALL_TOOLS | []): typeof ALL_T
   );
 
   return filtered;
-}
-
-function isBareHostUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    const path = parsed.pathname || '';
-    return path === '/' && !parsed.search;
-  } catch {
-    return false;
-  }
-}
-
-function resolveOutputDir(dirHint?: string): string | undefined {
-  if (!dirHint) return undefined;
-  const lower = dirHint.toLowerCase();
-  if (lower === 'desktop') return path.join(homedir(), 'Desktop');
-  if (lower === 'downloads' || lower === 'download') return path.join(homedir(), 'Downloads');
-  if (lower === 'documents') return path.join(homedir(), 'Documents', 'Clawdia');
-  return undefined;
-}
-
-function buildYtDlpCommand(
-  url: string,
-  preferredTool?: string,
-  outputDirHint?: string,
-): { argv: string[]; timeoutMs: number } | null {
-  if (!isToolAvailable('yt-dlp')) return null;
-  const entry = findFastPathEntryForUrl(url, preferredTool || 'yt-dlp');
-  if (!entry || entry.id !== 'yt-dlp') return null;
-  const outputDir = resolveOutputDir(outputDirHint);
-  return validateAndBuild(entry, { url, outputDir: outputDir || '' });
-}
-
-async function runYtDlpWithCookies(
-  url: string,
-  safeCmd: { argv: string[]; timeoutMs: number },
-): Promise<string> {
-  let cookiesPath: string | null = null;
-  try {
-    cookiesPath = await exportCookiesForUrl(url).catch(() => null);
-    const argv = cookiesPath ? [...safeCmd.argv, '--cookies', cookiesPath] : safeCmd.argv;
-    return await executeLocalTool('shell_exec', {
-      command: argv.join(' '),
-      timeout: safeCmd.timeoutMs / 1000,
-    });
-  } finally {
-    if (cookiesPath) {
-      try { await fs.unlink(cookiesPath); } catch { /* ignore */ }
-    }
-  }
 }
 
 function filterMediaExtractTools(tools: typeof ALL_TOOLS, allowBrowserAuth: boolean): typeof ALL_TOOLS {
@@ -1625,13 +1578,19 @@ export class ToolLoop {
       // Set up streaming with HTML interception
       const interceptor = createInterceptor();
       let streamedFullText = '';
+      // For tool-driven runs, defer visible streaming until we confirm this turn
+      // is final (no further tool calls). Prevents preview text from flashing,
+      // then disappearing when the model decides to call more tools.
+      const delayVisibleStream = enriched.intent === 'tools';
 
       // Only use the onText callback for streaming;
       // it fires synchronously per text_delta chunk
       const onText = (chunk: string) => {
         if (this.emitter.isDestroyed()) return;
         streamedFullText += chunk;
-        this.handleStreamChunk(chunk, interceptor);
+        if (!delayVisibleStream) {
+          this.handleStreamChunk(chunk, interceptor);
+        }
       };
 
       // Compress old tool results before sending — keeps last N at full size (model-tier aware),
@@ -1857,6 +1816,10 @@ export class ToolLoop {
         }
       }
       if (toolCalls.length === 0) {
+        if (delayVisibleStream && streamedFullText) {
+          this.handleStreamChunk(streamedFullText, interceptor);
+        }
+
         // TASK CREATION RETRY — if the LLM was supposed to call task_create but
         // returned text instead (common hallucination: writes a fake task ID in prose),
         // re-inject its response as context and force one more iteration.
