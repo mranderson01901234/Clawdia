@@ -1,0 +1,12 @@
+export { registerChatHandlers, type ChatHandlerDeps } from './chat-handlers';
+export { registerSettingsHandlers, type SettingsHandlerDeps } from './settings-handlers';
+export { registerWindowHandlers, type WindowHandlerDeps } from './window-handlers';
+export { registerDocumentHandlers, type DocumentHandlerDeps } from './document-handlers';
+export { registerAccountHandlers, type AccountHandlerDeps } from './account-handlers';
+export { registerMemoryHandlers } from './memory-handlers';
+export { registerVaultHandlers } from './vault-handlers';
+export { registerExecutorHandlers } from './executor-handlers';
+export { registerDashboardHandlers, type DashboardHandlerDeps } from './dashboard-handlers';
+export { registerTaskHandlers, type TaskHandlerDeps } from './task-handlers';
+export { registerTelegramHandlers, type TelegramHandlerDeps } from './telegram-handlers';
+export { registerCapabilityHandlers, type CapabilityHandlerDeps } from './capability-handlers';

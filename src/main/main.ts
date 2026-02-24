@@ -1,7 +1,7 @@
 // Log tap — mirrors all stdout/stderr to ~/.clawdia-live.log for AI monitoring
 import './log-tap';
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, shell, Tray } from 'electron';
+import { app, BrowserWindow, Menu, nativeImage, nativeTheme, Notification, Tray } from 'electron';
 import { execSync, spawn, type ChildProcess } from 'child_process';
 import { homedir } from 'os';
 import * as path from 'path';
@@ -15,23 +15,20 @@ import {
   type MCPServerHealthEvent,
   type MCPServerHealthStatus,
 } from '../shared/types';
-import { extractDocument } from './documents/extractor';
-import { createDocument } from './documents/creator';
 import { setupBrowserIpc, setMainWindow, closeBrowser, initPlaywright, setCdpPort, stopSessionReaper, killOrphanedCDPProcesses } from './browser/manager';
 import { BROWSER_TOOL_DEFINITIONS, registerPlaywrightSearchFallback } from './browser/tools';
 import { AnthropicClient, type LLMClient } from './llm/client';
 import { GeminiClient } from './llm/gemini-client';
 import { ConversationManager } from './llm/conversation';
-import { ToolLoop, clearPrefetchCache } from './llm/tool-loop';
-import { processChatMessage } from './llm/chat-pipeline';
+import { ToolLoop } from './llm/tool-loop';
 import { initHeadlessRunner } from './tasks/headless-runner';
 import { shutdown as shutdownTaskBrowser } from './tasks/task-browser';
 import { TaskScheduler, setSchedulerInstance } from './tasks/scheduler';
 import { getTaskDashboardItems } from './tasks/task-dashboard';
-import { getTask, listTasks, deleteTask, pauseTask, resumeTask, getRunsForTask, getRun, updateRun, cleanupZombieRuns, getExecutorForTask } from './tasks/task-store';
+import { getTask, listTasks, cleanupZombieRuns } from './tasks/task-store';
 import { detectFastPathTools } from './llm/tool-bootstrap';
 import { initializeCapabilityRegistry } from './capabilities/registry';
-import { getCapabilityPlatformFlags, setCapabilityPlatformFlags } from './capabilities/feature-flags';
+import { getCapabilityPlatformFlags } from './capabilities/feature-flags';
 import { loadConfiguredMcpServersSync, type DiscoveredMcpServer } from './capabilities/mcp-discovery';
 import { createCapabilityPlatformServices } from './capabilities/services';
 import {
@@ -41,36 +38,19 @@ import {
   getContainerNetworkMode,
 } from './capabilities/container-executor';
 import { setAmbientSummary } from './llm/system-prompt';
-import { strategyCache } from './llm/strategy-cache';
-import { store, runMigrations, resetStore, DEFAULT_AMBIENT_SETTINGS, type AmbientSettings, type ChatTabState, type ClawdiaStoreSchema } from './store';
+import { store, runMigrations, type AmbientSettings, type ClawdiaStoreSchema } from './store';
 import { DEFAULT_MODEL, DEFAULT_PROVIDER, getModelsForProvider, getModelProvider, type LLMProvider } from '../shared/models';
 import { usageTracker } from './usage-tracker';
-import { createLogger, setLogLevel, type LogLevel } from './logger';
-import { handleValidated, ipcSchemas } from './ipc-validator';
+import { createLogger } from './logger';
 import { initSearchCache, closeSearchCache } from './cache/search-cache';
 import { initArchive, closeArchive } from './archive/writer';
-import { listAccounts, addAccount, removeAccount } from './accounts/account-store';
 import { initLearningSystem, shutdownLearningSystem, siteKnowledge, userMemory } from './learning';
 import { initVault } from './vault/db';
-import { IngestionManager, ingestionEmitter } from './ingestion/manager';
-import { VaultSearch } from './vault/search';
-import { getIngestionJob } from './vault/documents';
-import { createPlan, addAction, getPlan, getActions } from './actions/ledger';
-import { ActionExecutor } from './actions/executor';
-import { ActionType, IngestionJob } from '../shared/vault-types';
 import { generateDashboardInsights, getCachedInsights } from './dashboard/suggestions';
 import { DashboardExecutor } from './dashboard/executor';
 import {
-  shouldAuthorize,
-  classifyAction,
-  clearTaskApprovals
-} from './autonomy-gate';
-import {
-  AutonomyMode,
   ApprovalRequest,
   ApprovalDecision,
-  AutonomyOverrides,
-  RiskLevel
 } from '../shared/autonomy';
 import { collectAmbientData, collectAmbientContext, formatCompactSummary } from './dashboard/ambient';
 import { loadDashboardState, saveDashboardState, computeContextHash, sessionHadActivity } from './dashboard/persistence';
@@ -78,10 +58,11 @@ import { buildProjectCards, buildActivityFeed } from './dashboard/state-builder'
 import { setTokenUsageCallback } from './llm/tool-loop';
 import { getBrowserStatus } from './browser/manager';
 import { logCookieDiagnostic } from './tasks/cookie-export';
-import { startTelegramBot, stopTelegramBot, notifyTaskResult, isTelegramBotRunning } from './integrations/telegram-bot';
+import { startTelegramBot, stopTelegramBot, notifyTaskResult } from './integrations/telegram-bot';
 
 const log = createLogger('main');
 // TEST FIX: Verifying cascade restart issue is resolved - 2026-02-07 TESTING NOW
+
 
 // Pick a free CDP port before Electron starts.
 // Must be synchronous because appendSwitch must run at module load time.
@@ -166,6 +147,20 @@ export const approvalSources = new Map<string, 'desktop' | 'telegram'>();
 import { sendApprovalRequest } from './integrations/telegram-bot';
 import { initAuditStore, closeAuditStore, appendAuditEvent, queryAuditEvents, getAuditSummary, clearAuditEvents, onAuditEvent } from './audit/audit-store';
 import { setDecisionSourceResolver } from './autonomy-gate';
+import {
+  registerChatHandlers,
+  registerSettingsHandlers,
+  registerWindowHandlers,
+  registerDocumentHandlers,
+  registerAccountHandlers,
+  registerMemoryHandlers,
+  registerVaultHandlers,
+  registerExecutorHandlers,
+  registerDashboardHandlers,
+  registerTaskHandlers,
+  registerTelegramHandlers,
+  registerCapabilityHandlers,
+} from './ipc';
 
 /**
  * Solicitor for autonomy approvals.
@@ -232,7 +227,6 @@ export function getClient(apiKey: string, model: string, provider: LLMProvider =
   return cachedClient;
 }
 
-const CHAT_TAB_STATE_KEY: keyof ClawdiaStoreSchema = 'chat_tab_state';
 const CONNECTION_WARMUP_TARGETS = [
   'https://api.anthropic.com/',
   'https://generativelanguage.googleapis.com/',
@@ -284,14 +278,6 @@ function getMaskedGeminiApiKey(): string {
   return `AIza...${suffix}`;
 }
 
-function sanitizeChatTabState(input: unknown): ChatTabState {
-  const state = (input ?? {}) as Partial<ChatTabState>;
-  const tabIds = Array.isArray(state.tabIds)
-    ? state.tabIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
-    : [];
-  const activeId = typeof state.activeId === 'string' ? state.activeId : null;
-  return { tabIds, activeId };
-}
 
 /** Broadcast current task list to renderer for dashboard update (debounced) */
 let _broadcastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1405,707 +1391,86 @@ function createWindow(): void {
 
 function setupIpcHandlers(): void {
   log.info('[IPC] setupIpcHandlers() starting — registering all IPC handlers');
-  handleValidated(IPC.CHAT_SEND, ipcSchemas[IPC.CHAT_SEND], async (_event, payload) => {
-    const { conversationId, message, images, documents, messageId } = payload;
-    if (!mainWindow) return { error: 'No window' };
 
-    const provider = getSelectedProvider();
-    const apiKey = getProviderApiKey(provider);
-    if (!apiKey) {
-      mainWindow.webContents.send(IPC_EVENTS.CHAT_THINKING, '');
-      mainWindow.webContents.send(IPC_EVENTS.CHAT_ERROR, { error: `No ${provider} API key configured` });
-      return { error: 'No API key' };
-    }
-
-    const model = getSelectedModel();
-    log.info(`[CHAT_SEND] provider=${provider} selectedModel=${model}`);
-    const client = getClient(apiKey, model, provider);
-    const win = mainWindow;
-
-    try {
-      const result = await processChatMessage({
-        message,
-        conversationId,
-        messageId,
-        emitter: wrapWindow(win),
-        client,
-        conversationManager,
-        images,
-        documents,
-        requestApproval: solicitorApproval,
-        onToolLoopCreated: (loop) => { activeToolLoop = loop; },
-        onResponse: (response, loop) => {
-          if (!win.isDestroyed()) {
-            if (!loop.streamed) {
-              win.webContents.send(IPC_EVENTS.CHAT_STREAM_TEXT, response);
-            }
-            win.webContents.send(IPC_EVENTS.CHAT_STREAM_END, response);
-          }
-        },
-        onError: (error) => {
-          if (!win.isDestroyed()) {
-            win.webContents.send(IPC_EVENTS.CHAT_THINKING, '');
-            win.webContents.send(IPC_EVENTS.CHAT_ERROR, { error: error?.message || 'Unknown error' });
-          }
-        },
-      });
-      return { conversationId: result.conversationId };
-    } catch (error: any) {
-      return { error: error?.message || 'Unknown error' };
-    }
-  });
-
-  handleValidated(IPC.CHAT_STOP, ipcSchemas[IPC.CHAT_STOP], async () => {
-    if (activeToolLoop) {
-      activeToolLoop.abort();
-      activeToolLoop = null;
-    }
-    mainWindow?.webContents.send(IPC_EVENTS.CHAT_THINKING, '');
-    return { stopped: true };
-  });
-
-  handleValidated(IPC.CHAT_NEW, ipcSchemas[IPC.CHAT_NEW], async () => {
-    clearPrefetchCache();
-    strategyCache.clear();
-    const conv = conversationManager.create();
-    clearTaskApprovals(conv.id);
-    return { id: conv.id };
-  });
-  handleValidated(IPC.CHAT_LIST, ipcSchemas[IPC.CHAT_LIST], async () => conversationManager.list());
-  handleValidated(IPC.CHAT_LOAD, ipcSchemas[IPC.CHAT_LOAD], async (_event, payload) => {
-    const { id } = payload;
-    clearPrefetchCache();
-    return conversationManager.get(id);
-  });
-  handleValidated(IPC.CHAT_DELETE, ipcSchemas[IPC.CHAT_DELETE], async (_event, payload) => {
-    const { id } = payload;
-    conversationManager.delete(id);
-    clearPrefetchCache();
-    return { deleted: true };
-  });
-  handleValidated(IPC.CHAT_GET_TITLE, ipcSchemas[IPC.CHAT_GET_TITLE], async (_event, payload) => {
-    return conversationManager.getTitle(payload.id);
-  });
-  handleValidated(IPC.CHAT_TABS_GET_STATE, ipcSchemas[IPC.CHAT_TABS_GET_STATE], async () => {
-    const stored = store.get(CHAT_TAB_STATE_KEY);
-    return sanitizeChatTabState(stored);
-  });
-  handleValidated(IPC.CHAT_TABS_SET_STATE, ipcSchemas[IPC.CHAT_TABS_SET_STATE], async (_event, payload) => {
-    const sanitized = sanitizeChatTabState(payload);
-    store.set(CHAT_TAB_STATE_KEY, sanitized);
-    return { success: true };
-  });
-
-  handleValidated(IPC.API_KEY_GET, ipcSchemas[IPC.API_KEY_GET], async () => {
-    const provider = getSelectedProvider();
-    return getProviderApiKey(provider);
-  });
-
-  handleValidated(IPC.API_KEY_SET, ipcSchemas[IPC.API_KEY_SET], async (_event, payload) => {
-    const { key } = payload;
-    const provider = payload.provider || getSelectedProvider();
-    store.set('selectedProvider', provider);
-    const normalized = key.trim();
-    if (provider === 'gemini') {
-      store.set('geminiApiKey', normalized);
-      void warmGeminiConnection(normalized);
-    } else {
-      store.set('anthropicApiKey', normalized);
-      void warmAnthropicMessagesConnection(normalized);
-    }
-    store.set('hasCompletedSetup', Boolean(normalized));
-    return { success: true };
-  });
-
-  handleValidated(IPC.HAS_COMPLETED_SETUP, ipcSchemas[IPC.HAS_COMPLETED_SETUP], async () => Boolean(store.get('hasCompletedSetup')));
-
-  handleValidated(IPC.API_KEY_CLEAR, ipcSchemas[IPC.API_KEY_CLEAR], async () => {
-    const provider = getSelectedProvider();
-    if (provider === 'gemini') {
-      store.set('geminiApiKey', '');
-    } else {
-      store.set('anthropicApiKey', '');
-    }
-    store.set('hasCompletedSetup', false);
-    return { success: true };
-  });
-
-  handleValidated(IPC.API_KEY_VALIDATE, ipcSchemas[IPC.API_KEY_VALIDATE], async (_event, payload) => {
-    const { key, model } = payload;
-    const provider = payload.provider || getSelectedProvider();
-    const result = await validateProviderApiKey(provider, key, model);
-    if (result.valid) {
-      if (provider === 'gemini') {
-        void warmGeminiConnection(key);
-      } else {
-        void warmAnthropicMessagesConnection(key);
-      }
-    }
-    return result;
-  });
-
-  handleValidated(IPC.PROVIDER_GET, (ipcSchemas as any)[IPC.PROVIDER_GET], async () =>
-    (store.get('selectedProvider') as LLMProvider | undefined) || DEFAULT_PROVIDER
-  );
-
-  handleValidated(IPC.PROVIDER_SET, (ipcSchemas as any)[IPC.PROVIDER_SET], async (_event, payload) => {
-    const { provider } = payload as { provider: LLMProvider };
-    const prevProvider = getSelectedProvider();
-    store.set('selectedProvider', provider);
-    const selectedModel = getSelectedModel();
-    if (getModelProvider(selectedModel) !== provider) {
-      const fallbackModel = getModelsForProvider(provider)[0]?.id;
-      if (fallbackModel) {
-        store.set('selectedModel', fallbackModel);
-      }
-    }
-    store.set('hasCompletedSetup', Boolean(getProviderApiKey(provider)));
-    log.info(`[PROVIDER_SET] previousProvider=${prevProvider} | newProvider=${provider}`);
-    cachedClient = null;
-    cachedClientApiKey = null;
-    cachedClientModel = null;
-    cachedClientProvider = null;
-    return { success: true };
-  });
-
-  handleValidated(IPC.MODEL_GET, ipcSchemas[IPC.MODEL_GET], async () => (store.get('selectedModel') as string) || DEFAULT_MODEL);
-
-  handleValidated(IPC.MODEL_SET, ipcSchemas[IPC.MODEL_SET], async (_event, payload) => {
-    const { model } = payload;
-    const previousModel = (store.get('selectedModel') as string) || DEFAULT_MODEL;
-    const modelProvider = getModelProvider(model);
-    store.set('selectedModel', model);
-    if (getSelectedProvider() !== modelProvider) {
-      store.set('selectedProvider', modelProvider);
-      store.set('hasCompletedSetup', Boolean(getProviderApiKey(modelProvider)));
-    }
-    log.info(`[MODEL_SET] previousModel=${previousModel} | newModel=${model} | modelProvider=${modelProvider} | selectedProvider=${getSelectedProvider()}`);
-    // Invalidate cached client so next request uses the new model.
-    cachedClient = null;
-    cachedClientApiKey = null;
-    cachedClientModel = null;
-    cachedClientProvider = null;
-    return { success: true };
-  });
-
-  handleValidated(IPC.AUTONOMY_GET, ipcSchemas[IPC.AUTONOMY_GET], async () => ({
-    mode: (store.get('autonomyMode') as string) || 'guided',
-    unrestrictedConfirmed: Boolean(store.get('unrestrictedConfirmed')),
-  }));
-
-  log.info(`[Main] Registering IPC handler for ${IPC.AUTONOMY_SET}`);
-  handleValidated(IPC.AUTONOMY_SET, (ipcSchemas as any)[IPC.AUTONOMY_SET], async (_event, payload) => {
-    const { mode, confirmUnrestricted } = payload as any;
-    log.info(`[AUTONOMY_SET] requested mode=${mode}, confirmUnrestricted=${confirmUnrestricted}`);
-
-    if (mode === 'unrestricted' && !store.get('unrestrictedConfirmed') && !confirmUnrestricted) {
-      log.warn('[AUTONOMY_SET] Unrestricted mode blocked: missing confirmation');
-      return { success: false, error: 'Unrestricted mode requires confirmation' };
-    }
-
-    if (confirmUnrestricted) {
-      store.set('unrestrictedConfirmed', true);
-      log.info('[AUTONOMY_SET] Unrestricted mode confirmed');
-    }
-
-    const prevMode = (store.get('autonomyMode') as string) || 'guided';
-    store.set('autonomyMode', mode);
-    log.info(`[AUTONOMY_SET] Mode updated to: ${mode}`);
-    if (prevMode !== mode) {
-      appendAuditEvent({
-        ts: Date.now(),
-        kind: 'mode_changed',
-        autonomyMode: mode,
-        detail: `Autonomy mode changed from ${prevMode} to ${mode}`,
-        outcome: 'info',
-      });
-    }
-    return { success: true, mode };
-  });
-
-  handleValidated(IPC.CAPABILITY_PLATFORM_STATUS_GET, (ipcSchemas as any)[IPC.CAPABILITY_PLATFORM_STATUS_GET], async () => {
-    return buildCapabilityPlatformStatus();
-  });
-
-  handleValidated(IPC.CAPABILITY_PLATFORM_FLAGS_SET, (ipcSchemas as any)[IPC.CAPABILITY_PLATFORM_FLAGS_SET], async (_event, payload: any) => {
-    const previous = getCapabilityPlatformFlags();
-    const next = setCapabilityPlatformFlags(payload.flags || {});
-    log.info(
-      `[CapabilityPlatform] flags updated: mcpRuntimeManager=${next.mcpRuntimeManager} containerExecution=${next.containerExecution}`
-    );
-
-    if (!previous.mcpRuntimeManager && next.mcpRuntimeManager) {
-      void startMcpRuntimeManager();
-    } else if (previous.mcpRuntimeManager && !next.mcpRuntimeManager) {
-      stopMcpRuntimeManager();
-    }
-
-    if (!previous.containerExecution && next.containerExecution) {
-      const runtime = await detectContainerRuntime();
-      log.info(`[CapabilityPlatform] container runtime after enable: ${runtime.detail}`);
-    }
-
-    return {
-      success: true,
-      status: await buildCapabilityPlatformStatus(),
-    };
-  });
-
-  handleValidated(IPC.SETTINGS_GET, ipcSchemas[IPC.SETTINGS_GET], async () => ({
-    selected_provider: getSelectedProvider(),
-    anthropic_api_key: getMaskedAnthropicApiKey(),
-    anthropic_key_masked: getMaskedAnthropicApiKey(),
-    gemini_api_key: getMaskedGeminiApiKey(),
-    gemini_key_masked: getMaskedGeminiApiKey(),
-    has_completed_setup: Boolean(store.get('hasCompletedSetup')),
-    selected_model: getSelectedModel(),
-    serper_api_key: store.get('serper_api_key') ? '••••••••' : '',
-    serpapi_api_key: store.get('serpapi_api_key') ? '••••••••' : '',
-    bing_api_key: store.get('bing_api_key') ? '••••••••' : '',
-    search_backend: store.get('search_backend') || 'serper',
-    mcp_servers_count: Array.isArray(store.get('mcpServers' as any)) ? (store.get('mcpServers' as any) as unknown[]).length : 0,
-  }));
-
-  handleValidated(IPC.SETTINGS_SET, ipcSchemas[IPC.SETTINGS_SET], async (_event, payload) => {
-    const { key, value } = payload;
-    if (key === 'anthropic_api_key' || key === 'anthropicApiKey') {
-      const normalized = String(value ?? '').trim();
-      store.set('anthropicApiKey', normalized);
-      void warmAnthropicMessagesConnection(normalized);
-      if (getSelectedProvider() === 'anthropic') {
-        store.set('hasCompletedSetup', Boolean(normalized));
-      }
-      return { success: true };
-    }
-    if (key === 'gemini_api_key' || key === 'geminiApiKey') {
-      const normalized = String(value ?? '').trim();
-      store.set('geminiApiKey', normalized);
-      void warmGeminiConnection(normalized);
-      if (getSelectedProvider() === 'gemini') {
-        store.set('hasCompletedSetup', Boolean(normalized));
-      }
-      return { success: true };
-    }
-    if (key === 'selectedProvider') {
-      const provider = String(value || DEFAULT_PROVIDER) as LLMProvider;
-      store.set('selectedProvider', provider);
-      const selectedModel = getSelectedModel();
-      if (getModelProvider(selectedModel) !== provider) {
-        const fallbackModel = getModelsForProvider(provider)[0]?.id;
-        if (fallbackModel) store.set('selectedModel', fallbackModel);
-      }
-      const hasKey = Boolean(getProviderApiKey(provider));
-      store.set('hasCompletedSetup', hasKey);
-      return { success: true };
-    }
-    store.set(key as keyof ClawdiaStoreSchema, value as any);
-    return { success: true };
-  });
-
-  handleValidated(IPC.WINDOW_MINIMIZE, ipcSchemas[IPC.WINDOW_MINIMIZE], () => {
-    mainWindow?.minimize();
-  });
-
-  handleValidated(IPC.WINDOW_MAXIMIZE, ipcSchemas[IPC.WINDOW_MAXIMIZE], () => {
-    if (mainWindow?.isMaximized()) {
-      mainWindow.unmaximize();
-    } else {
-      mainWindow?.maximize();
-    }
-  });
-
-  handleValidated(IPC.WINDOW_CLOSE, ipcSchemas[IPC.WINDOW_CLOSE], () => {
-    mainWindow?.close();
-  });
-
-  handleValidated(IPC.DOCUMENT_EXTRACT, ipcSchemas[IPC.DOCUMENT_EXTRACT], async (_event, data) => {
-    try {
-      const buf = Buffer.from(data.buffer);
-      const result = await extractDocument(buf, data.filename, data.mimeType);
-      return { success: true, ...result };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Extraction failed' };
-    }
-  });
-
-  handleValidated(IPC.DOCUMENT_SAVE, ipcSchemas[IPC.DOCUMENT_SAVE], async (_event, payload) => {
-    const { sourcePath, suggestedName } = payload;
-    if (!mainWindow) return { success: false };
-    const result = await dialog.showSaveDialog(mainWindow, {
-      defaultPath: suggestedName,
-      filters: [{ name: 'All Files', extensions: ['*'] }],
-    });
-    if (result.canceled || !result.filePath) return { success: false };
-    try {
-      await fs.promises.copyFile(sourcePath, result.filePath);
-      return { success: true, filePath: result.filePath };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Save failed' };
-    }
-  });
-
-  handleValidated(IPC.DOCUMENT_OPEN_FOLDER, ipcSchemas[IPC.DOCUMENT_OPEN_FOLDER], async (_event, payload) => {
-    const { filePath } = payload;
-    shell.showItemInFolder(filePath);
-    return { success: true };
-  });
-
-  handleValidated(IPC.FILE_OPEN, ipcSchemas[IPC.FILE_OPEN], async (_event, payload) => {
-    try {
-      let filePath = String(payload.filePath || '').trim();
-      if (filePath.startsWith('~')) {
-        filePath = path.join(homedir(), filePath.slice(1));
-      }
-      filePath = path.resolve(filePath);
-      if (!filePath.startsWith(homedir())) {
-        return { success: false, error: 'Refusing to open files outside the user home directory.' };
-      }
-      const stat = await fs.promises.stat(filePath);
-      if (!stat.isFile()) {
-        return { success: false, error: 'Path is not a file.' };
-      }
-      await shell.openPath(filePath);
-      return { success: true };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to open file.' };
-    }
-  });
-
-  handleValidated(IPC.CLIPBOARD_WRITE_TEXT, ipcSchemas[IPC.CLIPBOARD_WRITE_TEXT], async (_event, payload) => {
-    const { text } = payload;
-    clipboard.writeText(String(text ?? ''));
-    return { success: true };
-  });
-
-  handleValidated(IPC.LOG_LEVEL_SET, ipcSchemas[IPC.LOG_LEVEL_SET], async (_event, payload) => {
-    const { level } = payload;
-    const valid: LogLevel[] = ['debug', 'info', 'warn', 'error'];
-    if (valid.includes(level as LogLevel)) {
-      setLogLevel(level as LogLevel);
-      log.info(`Log level set to: ${level}`);
-      return { success: true };
-    }
-    return { success: false, error: `Invalid log level: ${level}` };
-  });
-
-  handleValidated(IPC.ACCOUNTS_LIST, ipcSchemas[IPC.ACCOUNTS_LIST], async () => listAccounts());
-
-  handleValidated(IPC.ACCOUNTS_ADD, ipcSchemas[IPC.ACCOUNTS_ADD], async (_event, payload) => {
-    const account = addAccount({ ...payload, isManual: true });
-    mainWindow?.webContents.send(IPC_EVENTS.ACCOUNTS_UPDATED, listAccounts());
-    return account;
-  });
-
-  handleValidated(IPC.ACCOUNTS_REMOVE, ipcSchemas[IPC.ACCOUNTS_REMOVE], async (_event, payload) => {
-    const removed = removeAccount(payload.id);
-    if (removed) {
-      mainWindow?.webContents.send(IPC_EVENTS.ACCOUNTS_UPDATED, listAccounts());
-    }
-    return { removed };
-  });
-
-  handleValidated(IPC.STORE_RESET, ipcSchemas[IPC.STORE_RESET], async () => {
-    resetStore(store);
-    return { success: true };
+  registerChatHandlers({
+    store,
+    getMainWindow: () => mainWindow,
+    getClient,
+    getSelectedProvider,
+    getProviderApiKey,
+    getSelectedModel,
+    conversationManager,
+    wrapWindow,
+    solicitorApproval,
+    getActiveToolLoop: () => activeToolLoop,
+    setActiveToolLoop: (loop) => { activeToolLoop = loop; },
   });
 
-  handleValidated(IPC.MEMORY_GET_ALL, ipcSchemas[IPC.MEMORY_GET_ALL], async () => {
-    return userMemory?.recallAll() ?? [];
+  registerSettingsHandlers({
+    store,
+    getSelectedProvider,
+    getSelectedModel,
+    getProviderApiKey,
+    getMaskedAnthropicApiKey,
+    getMaskedGeminiApiKey,
+    validateProviderApiKey,
+    warmAnthropicMessagesConnection,
+    warmGeminiConnection,
+    invalidateClientCache: () => {
+      cachedClient = null;
+      cachedClientApiKey = null;
+      cachedClientModel = null;
+      cachedClientProvider = null;
+    },
   });
 
-  handleValidated(IPC.MEMORY_FORGET, ipcSchemas[IPC.MEMORY_FORGET], async (_event, payload) => {
-    userMemory?.forget(payload.category, payload.key);
-    return { success: true };
+  registerWindowHandlers({
+    store,
+    getMainWindow: () => mainWindow,
   });
 
-  handleValidated(IPC.MEMORY_RESET, ipcSchemas[IPC.MEMORY_RESET], async () => {
-    userMemory?.reset();
-    return { success: true };
+  registerDocumentHandlers({
+    getMainWindow: () => mainWindow,
   });
 
-  handleValidated(IPC.SITE_KNOWLEDGE_GET, ipcSchemas[IPC.SITE_KNOWLEDGE_GET], async (_event, payload) => {
-    return siteKnowledge?.getContextForHostname(payload.hostname) ?? '';
+  registerAccountHandlers({
+    getMainWindow: () => mainWindow,
   });
 
-  handleValidated(IPC.SITE_KNOWLEDGE_RESET, ipcSchemas[IPC.SITE_KNOWLEDGE_RESET], async () => {
-    siteKnowledge?.reset();
-    return { success: true };
-  });
-
-  // Vault Handlers
-  ingestionEmitter.on('job-update', (job: IngestionJob) => {
-    BrowserWindow.getAllWindows().forEach((win) => {
-      win.webContents.send(IPC_EVENTS.VAULT_JOB_UPDATE, job);
-    });
-  });
-
-  handleValidated(IPC.VAULT_INGEST_FILE, ipcSchemas[IPC.VAULT_INGEST_FILE], async (_event, payload) => {
-    try {
-      const docId = await IngestionManager.ingest(payload.filePath);
-      return { success: true, docId };
-    } catch (err: any) {
-      return { success: false, error: err.message };
-    }
-  });
-
-  handleValidated(IPC.VAULT_SEARCH, ipcSchemas[IPC.VAULT_SEARCH], async (_event, payload) => {
-    const results = await VaultSearch.search(payload.query, payload.limit);
-    return { success: true, results };
-  });
-
-  handleValidated(IPC.VAULT_GET_JOB, ipcSchemas[IPC.VAULT_GET_JOB], async (_event, payload) => {
-    const job = getIngestionJob(payload.id);
-    return { success: true, job };
-  });
-
-  // Action Handlers
-  handleValidated(IPC.ACTION_CREATE_PLAN, ipcSchemas[IPC.ACTION_CREATE_PLAN], async (_event, payload) => {
-    const plan = createPlan(payload.description);
-    return { success: true, plan };
-  });
-
-  handleValidated(IPC.ACTION_ADD_ITEM, ipcSchemas[IPC.ACTION_ADD_ITEM], async (_event, payload) => {
-    const action = addAction(payload.planId, payload.type as ActionType, payload.payload, payload.sequenceOrder);
-    return { success: true, action };
-  });
-
-  handleValidated(IPC.ACTION_EXECUTE_PLAN, ipcSchemas[IPC.ACTION_EXECUTE_PLAN], async (_event, payload) => {
-    try {
-      await ActionExecutor.executePlan(payload.planId);
-      return { success: true };
-    } catch (err: any) {
-      return { success: false, error: err.message };
-    }
-  });
-
-  handleValidated(IPC.ACTION_UNDO_PLAN, ipcSchemas[IPC.ACTION_UNDO_PLAN], async (_event, payload) => {
-    try {
-      await ActionExecutor.undoPlan(payload.planId);
-      return { success: true };
-    } catch (err: any) {
-      return { success: false, error: err.message };
-    }
-  });
-
-  handleValidated(IPC.ACTION_GET_PLAN, ipcSchemas[IPC.ACTION_GET_PLAN], async (_event, payload) => {
-    const plan = getPlan(payload.planId);
-    return { success: true, plan };
-  });
-
-  handleValidated(IPC.ACTION_GET_ITEMS, ipcSchemas[IPC.ACTION_GET_ITEMS], async (_event, payload) => {
-    const items = getActions(payload.planId);
-    return { success: true, items };
-  });
-
-  // Dashboard
-  handleValidated(IPC.DASHBOARD_GET, ipcSchemas[IPC.DASHBOARD_GET], async () => {
-    return dashboardExecutor?.getCurrentState() ?? null;
-  });
-
-  handleValidated(IPC.DASHBOARD_DISMISS_RULE, ipcSchemas[IPC.DASHBOARD_DISMISS_RULE], async (_event, { ruleId }) => {
-    dashboardExecutor?.dismissAlert(ruleId);
-    return { success: true };
-  });
-
-  handleValidated(IPC.DASHBOARD_DISMISS_ALERT, ipcSchemas[IPC.DASHBOARD_DISMISS_ALERT], async (_event, { alertId }) => {
-    dashboardExecutor?.dismissAlert(alertId);
-    return { success: true };
-  });
-
-  handleValidated(IPC.DASHBOARD_SET_VISIBLE, ipcSchemas[IPC.DASHBOARD_SET_VISIBLE], async (_event, { visible }) => {
-    dashboardExecutor?.setDashboardVisible(visible);
-    return { success: true };
-  });
-
-  // Ambient settings
-  handleValidated(IPC.AMBIENT_SETTINGS_GET, ipcSchemas[IPC.AMBIENT_SETTINGS_GET], async () => {
-    const saved = store.get('ambientSettings') as AmbientSettings | undefined;
-    return saved ?? { ...DEFAULT_AMBIENT_SETTINGS };
-  });
-
-  handleValidated(IPC.AMBIENT_SETTINGS_SET, ipcSchemas[IPC.AMBIENT_SETTINGS_SET], async (_event, { settings }) => {
-    const current = (store.get('ambientSettings') as AmbientSettings | undefined) ?? { ...DEFAULT_AMBIENT_SETTINGS };
-    const merged = { ...current, ...settings } as AmbientSettings;
-    // Validate scanRoots is an array of strings
-    if (Array.isArray(merged.scanRoots)) {
-      merged.scanRoots = merged.scanRoots.filter((r: unknown) => typeof r === 'string' && r.trim().length > 0);
-    } else {
-      merged.scanRoots = DEFAULT_AMBIENT_SETTINGS.scanRoots;
-    }
-    // Clamp browserHistoryHours
-    if (typeof merged.browserHistoryHours !== 'number' || merged.browserHistoryHours < 1) {
-      merged.browserHistoryHours = DEFAULT_AMBIENT_SETTINGS.browserHistoryHours;
-    }
-    store.set('ambientSettings', merged);
-
-    // Re-scan immediately so changes take effect without restart
-    void (async () => {
-      try {
-        const rawData = await collectAmbientData();
-        const compact = formatCompactSummary(rawData);
-        if (compact) setAmbientSummary(compact);
-        log.info('[Ambient] Re-scanned after settings change');
-      } catch (err: any) {
-        log.warn(`[Ambient] Re-scan failed: ${err?.message || err}`);
-      }
-    })();
-
-    return { success: true };
-  });
-
-  // Task handlers
-  handleValidated(IPC.TASK_LIST, ipcSchemas[IPC.TASK_LIST], async () => {
-    return getTaskDashboardItems();
-  });
-
-  handleValidated(IPC.TASK_GET, ipcSchemas[IPC.TASK_GET], async (_event, { taskId }) => {
-    const task = getTask(taskId);
-    if (!task) return { success: false, error: 'Task not found' };
-    const runs = getRunsForTask(taskId, 5);
-    return { success: true, task, runs };
-  });
-
-  handleValidated(IPC.TASK_DELETE, ipcSchemas[IPC.TASK_DELETE], async (_event, { taskId }) => {
-    deleteTask(taskId);
-    broadcastTaskState();
-    return { success: true };
-  });
-
-  handleValidated(IPC.TASK_PAUSE, ipcSchemas[IPC.TASK_PAUSE], async (_event, { taskId }) => {
-    pauseTask(taskId);
-    taskScheduler?.onTaskPaused(taskId);
-    broadcastTaskState();
-    return { success: true };
-  });
-
-  handleValidated(IPC.TASK_RESUME, ipcSchemas[IPC.TASK_RESUME], async (_event, { taskId }) => {
-    resumeTask(taskId);
-    taskScheduler?.onTaskResumed(taskId);
-    broadcastTaskState();
-    return { success: true };
-  });
-
-  handleValidated(IPC.TASK_RUN_NOW, ipcSchemas[IPC.TASK_RUN_NOW], async (_event, { taskId }) => {
-    const result = await taskScheduler?.triggerManualRun(taskId);
-    broadcastTaskState();
-    return { success: true, result };
-  });
-
-  handleValidated(IPC.TASK_APPROVE_RUN, ipcSchemas[IPC.TASK_APPROVE_RUN], async (_event, { runId }) => {
-    // Approve: mark run as cancelled (we'll create a fresh run via triggerManualRun)
-    const run = getRun(runId);
-    if (!run) return { success: false, error: 'Run not found' };
-    updateRun(runId, { status: 'cancelled' });
-    // Trigger actual execution
-    const result = await taskScheduler?.triggerManualRun(run.taskId);
-    broadcastTaskState();
-    return { success: true, result };
-  });
-
-  handleValidated(IPC.TASK_DISMISS_RUN, ipcSchemas[IPC.TASK_DISMISS_RUN], async (_event, { runId }) => {
-    updateRun(runId, { status: 'cancelled' });
-    broadcastTaskState();
-    return { success: true };
-  });
+  registerMemoryHandlers();
 
-  handleValidated(IPC.TASK_GET_UNREAD, ipcSchemas[IPC.TASK_GET_UNREAD], async () => {
-    return { count: taskUnreadCount };
-  });
-
-  handleValidated(IPC.TASK_CLEAR_UNREAD, ipcSchemas[IPC.TASK_CLEAR_UNREAD], async () => {
-    taskUnreadCount = 0;
-    return { success: true };
-  });
-
-  handleValidated(IPC.TASK_GET_RUNS, ipcSchemas[IPC.TASK_GET_RUNS], async (_event, { taskId }) => {
-    const runs = getRunsForTask(taskId, 20);
-    return { success: true, runs };
-  });
-
-  handleValidated(IPC.TASK_GET_EXECUTOR, ipcSchemas[IPC.TASK_GET_EXECUTOR], async (_event, { taskId }) => {
-    const executor = getExecutorForTask(taskId);
-    return { success: true, executor };
-  });
-
-  // Telegram config
-  handleValidated(IPC.TELEGRAM_GET_CONFIG, ipcSchemas[IPC.TELEGRAM_GET_CONFIG], async () => ({
-    enabled: Boolean(store.get('telegramEnabled')),
-    hasToken: Boolean((store.get('telegramBotToken') as string | undefined)?.trim()),
-    authorizedChatId: store.get('telegramAuthorizedChatId') as number | undefined,
-    conversationId: (store.get('telegramConversationId') as string | undefined) || null,
-    running: isTelegramBotRunning(),
-  }));
+  registerVaultHandlers();
 
-  handleValidated(IPC.TELEGRAM_SET_TOKEN, ipcSchemas[IPC.TELEGRAM_SET_TOKEN], async (_event, { token }) => {
-    store.set('telegramBotToken', token.trim());
-    // Restart bot if enabled
-    if (store.get('telegramEnabled')) initTelegramIfEnabled();
-    return { success: true };
-  });
-
-  handleValidated(IPC.TELEGRAM_SET_ENABLED, ipcSchemas[IPC.TELEGRAM_SET_ENABLED], async (_event, { enabled }) => {
-    store.set('telegramEnabled', enabled);
-    if (enabled) {
-      initTelegramIfEnabled();
-    } else {
-      stopTelegramBot();
-    }
-    return { success: true };
-  });
-
-  handleValidated(IPC.TELEGRAM_CLEAR_AUTH, ipcSchemas[IPC.TELEGRAM_CLEAR_AUTH], async () => {
-    store.set('telegramAuthorizedChatId', undefined as any);
-    store.delete('telegramConversationId');
-    return { success: true };
-  });
-
-  handleValidated(IPC.APPROVAL_RESPONSE, (ipcSchemas as any)[IPC.APPROVAL_RESPONSE], async (_event, payload: any) => {
-    const { id, decision } = payload;
-    const resolver = pendingApprovals.get(id);
-    if (resolver) {
-      approvalSources.set(id, 'desktop');
-      // Clean up source after 5s (autonomy-gate reads it synchronously after resolve)
-      setTimeout(() => approvalSources.delete(id), 5000);
-      // Call resolver BEFORE deleting from map — resolveOnce guards on pendingApprovals.has()
-      resolver(decision as ApprovalDecision);
-      return { success: true };
-    }
-    return { success: false, error: 'Approval request not found or expired' };
-  });
-
-  // --- Audit / Security Timeline ---
-  ipcMain.handle(IPC.AUDIT_GET_EVENTS, async (_event, filters: any) => {
-    return queryAuditEvents(filters || {});
-  });
+  registerExecutorHandlers();
 
-  ipcMain.handle(IPC.AUDIT_CLEAR, async () => {
-    const count = clearAuditEvents();
-    return { success: true, count };
+  registerDashboardHandlers({
+    store,
+    getDashboardExecutor: () => dashboardExecutor,
   });
 
-  ipcMain.handle(IPC.AUDIT_GET_SUMMARY, async () => {
-    return getAuditSummary();
+  registerTaskHandlers({
+    getTaskScheduler: () => taskScheduler,
+    broadcastTaskState,
+    getTaskUnreadCount: () => taskUnreadCount,
+    setTaskUnreadCount: (count) => { taskUnreadCount = count; },
   });
 
-  handleValidated(IPC.AUTONOMY_GET_ALWAYS_APPROVALS, (ipcSchemas as any)[IPC.AUTONOMY_GET_ALWAYS_APPROVALS], async () => {
-    return (store.get('autonomyOverrides' as any) as AutonomyOverrides) || {};
+  registerTelegramHandlers({
+    store,
+    initTelegramIfEnabled,
   });
 
-  handleValidated(IPC.AUTONOMY_REMOVE_ALWAYS_APPROVAL, (ipcSchemas as any)[IPC.AUTONOMY_REMOVE_ALWAYS_APPROVAL], async (_event, payload: any) => {
-    const { risk } = payload;
-    const current = (store.get('autonomyOverrides' as any) as AutonomyOverrides) || {};
-    const next = { ...current };
-    delete next[risk as RiskLevel];
-    store.set('autonomyOverrides' as any, next);
-    log.info(`[Autonomy] Removed global override for ${risk}`);
-    appendAuditEvent({
-      ts: Date.now(),
-      kind: 'override_removed',
-      risk: risk as RiskLevel,
-      detail: `Always-approve removed for ${risk}`,
-      outcome: 'info',
-    });
-    return { success: true };
+  registerCapabilityHandlers({
+    store,
+    buildCapabilityPlatformStatus,
+    startMcpRuntimeManager,
+    stopMcpRuntimeManager,
+    appendAuditEvent,
+    queryAuditEvents,
+    clearAuditEvents,
+    getAuditSummary,
+    pendingApprovals,
+    approvalSources,
   });
 
   log.info('[IPC] setupIpcHandlers() complete — all handlers registered');
