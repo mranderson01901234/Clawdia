@@ -23,3 +23,11 @@ export {
   MAX_BATCH_CONCURRENCY,
   type LlmExtractorFn,
 } from './batch';
+
+export {
+  toolExtract,
+  toolVisualExtract,
+  toolSearchRich,
+  llmExtract,
+  llmExtractFromText,
+} from './extract';
