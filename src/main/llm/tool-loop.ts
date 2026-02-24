@@ -90,7 +90,6 @@ const MAX_TOOL_ITERATIONS_CEILING = 100;
 const MAX_TOOL_LOOP_WALL_MS = 20 * 60 * 1000; // 20 minutes hard ceiling per run
 const PAGE_READ_TOTAL_INPUT_BUDGET = 25_000;
 const PAGE_READ_SINGLE_PASS_MIN_SCORE = 0.8;
-const UNCACHED_RUNTIME_MAX_TOOLS = 18;
 const SIMPLE_BROWSER_EXECUTOR_MIN_SCORE = 0.75;
 const SIMPLE_BROWSER_READ_INTENT_RE = /\b(navigate|go to|open|visit|check|read|summarize|extract|inbox|email|unread|messages?)\b/i;
 const SIMPLE_BROWSER_INTERACTIVE_RE = /\b(click|type|fill|submit|post|tweet|reply|send|scroll|drag|drop)\b/i;
@@ -128,94 +127,19 @@ import {
   type ExecutorTraceStep,
 } from './executor-registry';
 import type { ArchetypeId } from './task-archetype';
-
-const ALL_TOOLS = [...BROWSER_TOOL_DEFINITIONS, ...LOCAL_TOOL_DEFINITIONS, SEQUENTIAL_THINKING_TOOL_DEFINITION, ...VAULT_TOOL_DEFINITIONS, ...TASK_TOOL_DEFINITIONS, ...ARCHIVE_TOOL_DEFINITIONS, DEEP_RESEARCH_TOOL_DEFINITION];
-const VAULT_TOOL_NAMES = new Set(VAULT_TOOL_DEFINITIONS.map(t => t.name));
-const TASK_TOOL_NAMES = new Set(TASK_TOOL_DEFINITIONS.map(t => t.name));
-const ARCHIVE_TOOL_NAMES = new Set(ARCHIVE_TOOL_DEFINITIONS.map(t => t.name));
-const ALWAYS_INCLUDE_LOCAL = new Set(['create_document']);
-const ALWAYS_INCLUDE_REASONING = new Set(['sequential_thinking']);
-const BROWSER_CORE_TOOL_NAMES = new Set([
-  'browser_navigate',
-  'browser_read_page',
-  'browser_read_tabs',
-  'browser_extract',
-  'browser_tab',
-  'browser_click',
-  'browser_type',
-  'browser_press_key',
-  'browser_scroll',
-  'browser_screenshot',
-  'browser_search',
-  'browser_search_rich',
-  'browser_news',
-  'browser_images',
-  'cache_read',
-  ...Array.from(ALWAYS_INCLUDE_REASONING),
-]);
-const BROWSER_EXPANDED_TOOL_NAMES = new Set([
-  ...Array.from(BROWSER_CORE_TOOL_NAMES),
-  'browser_batch',
-  'browser_visual_extract',
-  'browser_interact',
-  'browser_fill_form',
-  'browser_shopping',
-  'browser_places',
-  'memory_search',
-  'file_read',
-  'directory_tree',
-  'process_manager',
-  'shell_exec',
-]);
-const LOCAL_CORE_TOOL_NAMES = new Set([
-  'file_read',
-  'file_write',
-  'file_edit',
-  'directory_tree',
-  'process_manager',
-  'shell_exec',
-  'cache_read',
-  'cache_write',
-  'memory_search',
-  ...Array.from(ALWAYS_INCLUDE_REASONING),
-  ...Array.from(ALWAYS_INCLUDE_LOCAL),
-]);
-const LOCAL_EXPANDED_TOOL_NAMES = new Set([
-  ...Array.from(LOCAL_CORE_TOOL_NAMES),
-  'browser_navigate',
-  'browser_read_page',
-  'browser_extract',
-  'browser_read_tabs',
-  'browser_tab',
-  'browser_search',
-  'browser_search_rich',
-  'browser_news',
-  'browser_images',
-]);
-const EXPANDED_LOCAL_FOR_BROWSER = new Set([
-  'shell_exec',
-  'file_read',
-  'file_edit',
-  'file_write',
-  'directory_tree',
-  'process_manager',
-  'memory_search',
-  'cache_read',
-  'cache_write',
-  'sequential_thinking',
-  ...Array.from(ALWAYS_INCLUDE_LOCAL),
-]);
-const BROWSER_BRIDGE_TOOLS_FOR_LOCAL = new Set([
-  'browser_navigate',
-  'browser_read_page',
-  'browser_extract',
-  'browser_read_tabs',
-  'browser_tab',
-  'browser_search',
-  'browser_search_rich',
-  'browser_news',
-  'browser_images',
-]);
+import {
+  ALL_TOOLS,
+  type ToolArray,
+  VAULT_TOOL_NAMES,
+  TASK_TOOL_NAMES,
+  ARCHIVE_TOOL_NAMES,
+  MEDIA_EXTRACT_FORBIDDEN_BROWSER_TOOLS,
+  PAGE_READ_MINIMAL_TOOL_NAMES,
+  applyToolClassFilter,
+  filterToolsForBrowserHealth,
+  filterMediaExtractTools,
+  optimizeToolsForUncachedRuntime,
+} from './tool-filter';
 
 const CAPABILITY_CHANNEL_BY_EVENT_NAME: Partial<Record<CapabilityLifecycleEventName, string>> = {
   CAPABILITY_DISCOVERED: IPC_EVENTS.CAPABILITY_DISCOVERED,
@@ -243,107 +167,8 @@ export function setTokenUsageCallback(cb: typeof tokenUsageCallback): void {
 const MEDIA_EXTRACT_FAST_PATH_MIN_SCORE = 0.8;
 const MEDIA_EXTRACT_CDN_DENY_RE = /(MissingKey|Key-Pair-Id|403\s+Forbidden|HTTP\/?1\.\d\s+403|AccessDenied|Forbidden)/i;
 const MEDIA_EXTRACT_CURL_FFMPEG_RE = /\b(curl|ffmpeg)\b/i;
-const MEDIA_EXTRACT_FFMPEG_RE = /\bffmpeg\b/i;
-const MEDIA_EXTRACT_FORBIDDEN_BROWSER_TOOLS = new Set([
-  'browser_screenshot',
-  'browser_click',
-  'browser_type',
-  'browser_scroll',
-  'browser_interact',
-  'browser_fill_form',
-  'browser_visual_extract',
-]);
-const MEDIA_EXTRACT_ALLOWED_BROWSER_READ = new Set([
-  'browser_navigate',
-  'browser_read_page',
-  'browser_extract',
-  'browser_read_tabs',
-  'browser_batch',
-  'browser_search',
-  'browser_search_rich',
-]);
 // FFmpeg, curl, wget are now ALLOWED for media processing (v1.0.6+). Only system package managers restricted.
 const MEDIA_EXTRACT_FORBIDDEN_SHELL_RE = /\b(xdotool|apt-get|brew|pip|pip3)\b/i;
-const BROWSER_TOOLS_ALLOWED_WITHOUT_PLAYWRIGHT = new Set([
-  'browser_search',
-  'browser_news',
-  'browser_shopping',
-  'browser_places',
-  'browser_images',
-  'browser_navigate',
-  'browser_tab',
-]);
-
-function filterToolsForBrowserHealth(tools: typeof ALL_TOOLS | []): typeof ALL_TOOLS | [] {
-  if (!Array.isArray(tools) || tools.length === 0) return tools;
-
-  const browserStatus = getBrowserStatus().status;
-  if (browserStatus !== 'error' && browserStatus !== 'busy') return tools;
-
-  // In degraded mode, always restore the full non-browser capability set so
-  // a browser-only intent classification never traps the model.
-  const filtered = ALL_TOOLS.filter((tool) => {
-    if (!tool.name.startsWith('browser_')) return true;
-    return BROWSER_TOOLS_ALLOWED_WITHOUT_PLAYWRIGHT.has(tool.name);
-  }) as typeof ALL_TOOLS;
-
-  log.warn(
-    `[BrowserHealth] status=${browserStatus}; forcing degraded toolset (${filtered.length}/${ALL_TOOLS.length} tools)`
-  );
-
-  return filtered;
-}
-
-function filterMediaExtractTools(tools: typeof ALL_TOOLS, allowBrowserAuth: boolean): typeof ALL_TOOLS {
-  return tools.filter((t) => {
-    if (!t.name.startsWith('browser_')) return true;
-    if (MEDIA_EXTRACT_FORBIDDEN_BROWSER_TOOLS.has(t.name)) return false;
-    if (allowBrowserAuth) {
-      return MEDIA_EXTRACT_ALLOWED_BROWSER_READ.has(t.name);
-    }
-    return MEDIA_EXTRACT_ALLOWED_BROWSER_READ.has(t.name);
-  });
-}
-
-function applyToolClassFilter(toolClass: ToolClass): typeof ALL_TOOLS {
-  if (toolClass === 'browser') {
-    return ALL_TOOLS.filter((tool) =>
-      BROWSER_CORE_TOOL_NAMES.has(tool.name) ||
-      TASK_TOOL_NAMES.has(tool.name) ||
-      ARCHIVE_TOOL_NAMES.has(tool.name)
-    ) as typeof ALL_TOOLS;
-  }
-  if (toolClass === 'local') {
-    return ALL_TOOLS.filter((tool) =>
-      LOCAL_CORE_TOOL_NAMES.has(tool.name) ||
-      TASK_TOOL_NAMES.has(tool.name) ||
-      ARCHIVE_TOOL_NAMES.has(tool.name)
-    ) as typeof ALL_TOOLS;
-  }
-  return ALL_TOOLS;
-}
-
-function applyExpandedClassFilter(toolClass: ToolClass): typeof ALL_TOOLS {
-  if (toolClass === 'browser') {
-    return ALL_TOOLS.filter((tool) =>
-      BROWSER_EXPANDED_TOOL_NAMES.has(tool.name) ||
-      TASK_TOOL_NAMES.has(tool.name) ||
-      ARCHIVE_TOOL_NAMES.has(tool.name) ||
-      VAULT_TOOL_NAMES.has(tool.name) ||
-      tool.name === 'deep_research'
-    ) as typeof ALL_TOOLS;
-  }
-  if (toolClass === 'local') {
-    return ALL_TOOLS.filter((tool) =>
-      LOCAL_EXPANDED_TOOL_NAMES.has(tool.name) ||
-      TASK_TOOL_NAMES.has(tool.name) ||
-      ARCHIVE_TOOL_NAMES.has(tool.name) ||
-      VAULT_TOOL_NAMES.has(tool.name) ||
-      tool.name === 'deep_research'
-    ) as typeof ALL_TOOLS;
-  }
-  return ALL_TOOLS;
-}
 
 async function executeTool_deprecated(
   name: string,
@@ -437,63 +262,6 @@ const BROWSER_STATELESS_TOOL_NAMES = new Set([
   'browser_images',
   'cache_read',
 ]);
-const PAGE_READ_MINIMAL_TOOL_NAMES = new Set([
-  'browser_navigate',
-  'browser_read_page',
-  'browser_read_tabs',
-  'browser_extract',
-  'browser_tab',
-  'cache_read',
-]);
-const UNCACHED_RUNTIME_TOOL_PRIORITY = [
-  'browser_navigate',
-  'browser_read_page',
-  'browser_read_tabs',
-  'browser_extract',
-  'browser_tab',
-  'browser_click',
-  'browser_type',
-  'browser_press_key',
-  'browser_scroll',
-  'browser_screenshot',
-  'browser_search',
-  'browser_search_rich',
-  'browser_news',
-  'browser_images',
-  'cache_read',
-  'sequential_thinking',
-  'memory_search',
-  'file_read',
-  'directory_tree',
-  'process_manager',
-];
-
-function optimizeToolsForUncachedRuntime(tools: typeof ALL_TOOLS | []): typeof ALL_TOOLS | [] {
-  if (!Array.isArray(tools) || tools.length <= UNCACHED_RUNTIME_MAX_TOOLS) return tools;
-
-  const byName = new Map<string, typeof tools[number]>();
-  for (const tool of tools) byName.set(tool.name, tool);
-
-  const selected: Array<typeof tools[number]> = [];
-  for (const name of UNCACHED_RUNTIME_TOOL_PRIORITY) {
-    const tool = byName.get(name);
-    if (!tool) continue;
-    selected.push(tool);
-    byName.delete(name);
-    if (selected.length >= UNCACHED_RUNTIME_MAX_TOOLS) break;
-  }
-
-  if (selected.length < UNCACHED_RUNTIME_MAX_TOOLS) {
-    for (const tool of tools) {
-      if (selected.length >= UNCACHED_RUNTIME_MAX_TOOLS) break;
-      if (selected.some((t) => t.name === tool.name)) continue;
-      selected.push(tool);
-    }
-  }
-
-  return selected as typeof ALL_TOOLS;
-}
-
 const HYBRID_HEADLESS_TOOL_NAMES = new Set([
   'browser_read_page',
   'browser_extract',
@@ -1486,7 +1254,7 @@ export class ToolLoop {
       // tier 0: strict class-filtered tools
       // tier 1: class-filtered + bridge tools
       // tier 2: full toolset
-      let tools: typeof ALL_TOOLS | [] = [];
+      let tools: ToolArray | [] = [];
       if (toolCallCount >= MAX_TOOL_CALLS) {
         tools = [];
       } else if (singlePassPageRead && pageReadFinalizeQueued) {
@@ -1506,10 +1274,10 @@ export class ToolLoop {
         const toolClass = enriched.toolClass;
         let filteredTools =
           toolExposureTier === 0
-            ? applyToolClassFilter(toolClass)
+            ? applyToolClassFilter(toolClass, false)
             : toolExposureTier === 1
-              ? applyExpandedClassFilter(toolClass)
-              : (ALL_TOOLS as typeof ALL_TOOLS);
+              ? applyToolClassFilter(toolClass, true)
+              : (ALL_TOOLS as ToolArray);
 
         if (toolExposureTier === 0) {
           if (toolClass === 'browser') {
