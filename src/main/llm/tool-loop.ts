@@ -49,6 +49,17 @@ import {
   StreamInterceptorState,
 } from './stream-interceptor';
 import {
+  type SearchEntry,
+  SEARCH_TOOL_NAMES,
+  normalizeTokens,
+  makeSearchSignature,
+  isDuplicateSearch,
+} from './search-dedup';
+import {
+  appendUniqueResponsePart,
+  dedupeFinalResponseText,
+} from './response-dedup';
+import {
   createLivePreviewTab,
   writeLiveHtml,
   closeLiveHtml,
@@ -562,13 +573,6 @@ const NAV_PREFETCH_KEYWORDS: Record<string, string> = {
   aws: 'https://console.aws.amazon.com',
 };
 
-interface SearchEntry {
-  toolName: string;
-  tokens: string[];
-  signature: string;
-  raw: string;
-}
-
 interface ToolCall {
   id: string;
   name: string;
@@ -636,56 +640,7 @@ const prefetchCache: {
   navigation: null,
 };
 
-const SEARCH_TOOL_NAMES = new Set([
-  'browser_search',
-  'browser_search_rich',
-  'browser_news',
-  'browser_shopping',
-  'browser_places',
-  'browser_images',
-]);
-
-const SEARCH_STOPWORDS = new Set([
-  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'how', 'in', 'is', 'it', 'of', 'on', 'or', 'that',
-  'the', 'to', 'was', 'were', 'what', 'when', 'where', 'which', 'who', 'why', 'with', 'near', 'latest', 'new', 'news',
-  'about', 'vs', 'versus', 'today', 'current', 'now',
-]);
-
 const DOCUMENT_REQUEST_PATTERN = /\b(docx?|pdf|xlsx?|spreadsheet|report|proposal|resume|whitepaper|generate\s+(a\s+)?document|create\s+(a\s+)?document)\b/i;
-
-function normalizeTokens(query: string): string[] {
-  return Array.from(
-    new Set(
-      query
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, ' ')
-        .split(/\s+/)
-        .filter((token) => token && !SEARCH_STOPWORDS.has(token))
-    )
-  ).sort();
-}
-
-function makeSearchSignature(tokens: string[]): string {
-  return tokens.join('|');
-}
-
-function isDuplicateSearch(toolName: string, query: string, history: SearchEntry[]): boolean {
-  const tokens = normalizeTokens(query);
-  if (!tokens.length) return false;
-  const signature = makeSearchSignature(tokens);
-  for (const entry of history) {
-    // Avoid suppressing distinct search intents across different specialized tools.
-    if (entry.toolName !== toolName) continue;
-    if (entry.signature === signature) return true;
-    if (!entry.tokens.length) continue;
-    const overlap = entry.tokens.filter((token) => tokens.includes(token)).length;
-    const base = Math.max(entry.tokens.length, tokens.length);
-    if (base > 0 && overlap / base >= 0.7) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function looksLikeDocumentRequest(input: string): boolean {
   return DOCUMENT_REQUEST_PATTERN.test(input);
@@ -711,84 +666,6 @@ function makeMessage(role: Message['role'], content: string): Message {
     content,
     createdAt: new Date().toISOString(),
   };
-}
-
-function normalizeTextFingerprint(input: string): string {
-  return input.replace(/\s+/g, ' ').trim().toLowerCase();
-}
-
-function findMaxOverlapSuffixPrefix(existing: string, incoming: string, minOverlap = 40): number {
-  const max = Math.min(existing.length, incoming.length);
-  for (let size = max; size >= minOverlap; size -= 1) {
-    if (existing.slice(-size) === incoming.slice(0, size)) return size;
-  }
-  return 0;
-}
-
-function appendUniqueResponsePart(parts: string[], part: string): void {
-  const incoming = part.trim();
-  if (!incoming) return;
-  if (parts.length === 0) {
-    parts.push(incoming);
-    return;
-  }
-
-  const current = parts.join('\n').trim();
-  if (!current) {
-    parts.push(incoming);
-    return;
-  }
-
-  // Fully duplicated continuation chunk.
-  if (current.includes(incoming)) return;
-
-  // If the model restarts and sends the full response again, keep the newer one.
-  if (incoming.includes(current) && incoming.length > current.length) {
-    parts.splice(0, parts.length, incoming);
-    return;
-  }
-
-  // Trim overlap when continuation starts with already-emitted suffix.
-  const overlap = findMaxOverlapSuffixPrefix(current, incoming);
-  if (overlap > 0) {
-    const remainder = incoming.slice(overlap).trim();
-    if (remainder) parts.push(remainder);
-    return;
-  }
-
-  parts.push(incoming);
-}
-
-function dedupeFinalResponseText(text: string): string {
-  if (!text) return '';
-
-  // Remove duplicate paragraphs while preserving order.
-  const paragraphs = text.split(/\n{2,}/);
-  const seen = new Set<string>();
-  const uniqueParagraphs: string[] = [];
-  for (const paragraph of paragraphs) {
-    const trimmed = paragraph.trim();
-    if (!trimmed) continue;
-    const fp = normalizeTextFingerprint(trimmed);
-    if (trimmed.length > 24 && seen.has(fp)) continue;
-    seen.add(fp);
-    uniqueParagraphs.push(trimmed);
-  }
-
-  const joined = uniqueParagraphs.join('\n\n');
-  const normalized = joined.replace(/\s+/g, ' ').trim();
-
-  // If text is repeated back-to-back, keep one copy.
-  const half = Math.floor(normalized.length / 2);
-  if (
-    normalized.length > 200 &&
-    normalized.length % 2 === 0 &&
-    normalizeTextFingerprint(normalized.slice(0, half)) === normalizeTextFingerprint(normalized.slice(half))
-  ) {
-    return normalized.slice(0, half).trim();
-  }
-
-  return joined.trim();
 }
 
 function shouldUseSimpleBrowserExecutor(
