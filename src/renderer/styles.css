@@ -1561,6 +1561,56 @@ button:disabled {
   font-size: 0.95em;
 }
 
+/* ===== Enterprise Tables ===== */
+.table-container {
+  overflow-x: auto;
+  margin: 12px 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.enterprise-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.enterprise-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.enterprise-table th {
+  background: rgba(255, 255, 255, 0.06);
+  padding: 10px 14px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-primary, #e0e0e0);
+  border-bottom: 2px solid rgba(255, 255, 255, 0.1);
+  white-space: nowrap;
+}
+
+.enterprise-table td {
+  padding: 8px 14px;
+  color: var(--text-primary, #e0e0e0);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.enterprise-table tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.enterprise-table tbody tr:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+/* First column emphasis */
+.enterprise-table td:first-child {
+  font-weight: 500;
+}
+
 .browser-nav {
   display: flex;
   gap: 4px;

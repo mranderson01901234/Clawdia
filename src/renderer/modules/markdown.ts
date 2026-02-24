@@ -11,6 +11,7 @@ import {
 // LRU Markdown Cache - avoids re-parsing identical content
 // ---------------------------------------------------------------------------
 const MARKDOWN_CACHE_MAX_SIZE = 500;
+const MARKDOWN_RENDER_VERSION = 'v3-domain-links-no-secondary';
 const markdownCache = new Map<string, string>();
 const cacheAccessOrder: string[] = [];
 
@@ -46,53 +47,12 @@ function setCachedMarkdown(key: string, html: string): void {
 }
 
 // ---------------------------------------------------------------------------
-// Generate friendly, shortened display text for URLs
+// Generate domain-only display text for URLs
 // ---------------------------------------------------------------------------
 function generateFriendlyUrlDisplay(urlString: string): string {
   try {
     const url = new URL(urlString);
-    const host = url.hostname.replace('www.', '');
-
-    // GitHub releases: /owner/repo/releases/tag/vX.Y.Z → "GitHub Release vX.Y.Z"
-    const ghReleaseMatch = url.pathname.match(/^\/(\w+)\/(\w+)\/releases\/tag\/(v[\d.]+)/);
-    if (host === 'github.com' && ghReleaseMatch) {
-      return `GitHub Release ${ghReleaseMatch[3]}`;
-    }
-
-    // GitHub repo: /owner/repo → "GitHub: owner/repo"
-    const ghRepoMatch = url.pathname.match(/^\/(\w+)\/(\w+)(?:\/)?$/);
-    if (host === 'github.com' && ghRepoMatch) {
-      return `GitHub: ${ghRepoMatch[1]}/${ghRepoMatch[2]}`;
-    }
-
-    // GitHub PRs/issues: /owner/repo/pull|issues/N → "GitHub PR #N" or "GitHub Issue #N"
-    const ghPrMatch = url.pathname.match(/^\/(\w+)\/(\w+)\/(pull|issues)\/(\d+)/);
-    if (host === 'github.com' && ghPrMatch) {
-      const type = ghPrMatch[3] === 'pull' ? 'PR' : 'Issue';
-      return `GitHub ${type} #${ghPrMatch[4]}`;
-    }
-
-    // Twitter/X tweets: /user/status/ID → "Tweet from @user"
-    const xTweetMatch = url.pathname.match(/^\/(\w+)\/status\/(\d+)/);
-    if ((host === 'twitter.com' || host === 'x.com') && xTweetMatch) {
-      return `Tweet from @${xTweetMatch[1]}`;
-    }
-
-    // Twitter/X profile: /user → "@user on Twitter"
-    const xProfileMatch = url.pathname.match(/^\/(\w+)(?:\/)?$/);
-    if ((host === 'twitter.com' || host === 'x.com') && xProfileMatch && url.pathname !== '/home' && url.pathname !== '/') {
-      return `@${xProfileMatch[1]} on ${host === 'x.com' ? 'X' : 'Twitter'}`;
-    }
-
-    // Default fallback: truncated pathname if available
-    let display = host;
-    const path = url.pathname.replace(/^\/$/, '').replace(/\/$/, '');
-    if (path.length > 0) {
-      const truncated = path.length > 25 ? path.slice(0, 25) + '…' : path;
-      display = `${host}${truncated}`;
-    }
-
-    return display;
+    return url.hostname.replace(/^www\./, '');
   } catch {
     // If URL parsing fails, return the original
     return urlString;
@@ -115,7 +75,7 @@ export function renderMarkdown(text: string, skipCache: boolean = false): string
     return escapeHtml(text);
   }
 
-  const cacheKey = quickHash(text);
+  const cacheKey = `${MARKDOWN_RENDER_VERSION}:${quickHash(text)}`;
   const cached = getCachedMarkdown(cacheKey);
   if (cached) return cached;
 
@@ -152,6 +112,9 @@ export function renderMarkdown(text: string, skipCache: boolean = false): string
     .replace(/\n\n/g, '</p><p>')
     .replace(/\n/g, '<br>');
 
+  // Parse markdown tables: | col1 | col2 | → <table>
+  html = parseMarkdownTables(html);
+
   // Restore markdown links [text](url) — use the author's display text
   for (const { placeholder, url, display } of linkPlaceholders) {
     const link = `<a href="${escapeHtml(url)}" class="source-link" data-source-url="${escapeHtml(url)}" data-source-title="${escapeHtml(display)}" title="${escapeHtml(url)}" target="_blank" rel="noreferrer">${escapeHtml(display)}</a>`;
@@ -160,8 +123,8 @@ export function renderMarkdown(text: string, skipCache: boolean = false): string
 
   // Restore bare URLs as proper link elements with clean (un-escaped) href/data attrs
   for (const { placeholder, url } of urlPlaceholders) {
-    const display = generateFriendlyUrlDisplay(url);
-    const link = `<a href="${escapeHtml(url)}" class="source-link" data-source-url="${escapeHtml(url)}" data-source-title="${escapeHtml(display)}" title="${escapeHtml(url)}" target="_blank" rel="noreferrer">${escapeHtml(display)}</a>`;
+    const domain = generateFriendlyUrlDisplay(url);
+    const link = `<a href="${escapeHtml(url)}" class="source-link source-link--bare" data-source-url="${escapeHtml(url)}" data-source-title="${escapeHtml(domain)}" title="${escapeHtml(url)}" target="_blank" rel="noreferrer"><span class="source-link-domain">${escapeHtml(domain)}</span></a>`;
     html = html.replace(placeholder, link);
   }
 
@@ -173,11 +136,61 @@ export function renderMarkdown(text: string, skipCache: boolean = false): string
 }
 
 // ---------------------------------------------------------------------------
+// Markdown table parser — converts | col | col | blocks into <table> HTML
+// ---------------------------------------------------------------------------
+function parseMarkdownTables(html: string): string {
+  // Match table blocks: lines starting with | that include at least one |---|
+  const tableRegex = /(?:^|\n|<br>)((?:\|[^\n]+\|\s*(?:\n|<br>))+)/g;
+
+  return html.replace(tableRegex, (match, tableBlock: string) => {
+    const lines = tableBlock.trim().split(/\n|<br>/);
+    if (lines.length < 2) return match;
+
+    // Check for separator row (|---|---|)
+    const sepIndex = lines.findIndex((line: string) => /^\|[\s\-:|]+\|$/.test(line.trim()));
+    if (sepIndex < 0) return match;
+
+    const headerLines = lines.slice(0, sepIndex);
+    const bodyLines = lines.slice(sepIndex + 1);
+
+    const parseCells = (line: string): string[] =>
+      line.split('|').slice(1, -1).map((c: string) => c.trim());
+
+    let table = '<div class="table-container"><table class="enterprise-table">';
+
+    // Header
+    if (headerLines.length > 0) {
+      table += '<thead>';
+      for (const headerLine of headerLines) {
+        const cells = parseCells(headerLine);
+        table += '<tr>' + cells.map((c: string) => `<th>${c}</th>`).join('') + '</tr>';
+      }
+      table += '</thead>';
+    }
+
+    // Body
+    if (bodyLines.length > 0) {
+      table += '<tbody>';
+      for (const bodyLine of bodyLines) {
+        if (!bodyLine.trim() || !bodyLine.includes('|')) continue;
+        const cells = parseCells(bodyLine);
+        table += '<tr>' + cells.map((c: string) => `<td>${c}</td>`).join('') + '</tr>';
+      }
+      table += '</tbody>';
+    }
+
+    table += '</table></div>';
+    return '\n' + table + '\n';
+  });
+}
+
+// ---------------------------------------------------------------------------
 // HTML sanitization
 // ---------------------------------------------------------------------------
 function sanitizeHtml(html: string): string {
   return DOMPurify.sanitize(html, {
-    ALLOWED_TAGS: ['strong', 'em', 'code', 'p', 'br', 'h1', 'h2', 'h3', 'li', 'a', 'span', 'div'],
+    ALLOWED_TAGS: ['strong', 'em', 'code', 'p', 'br', 'h1', 'h2', 'h3', 'li', 'a', 'span', 'div',
+      'table', 'thead', 'tbody', 'tr', 'th', 'td'],
     ALLOWED_ATTR: ['href', 'target', 'rel', 'class', 'title', 'data-source-url', 'data-source-title', 'data-file-path', 'aria-label'],
   });
 }
