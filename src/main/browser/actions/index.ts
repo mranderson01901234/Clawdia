@@ -31,3 +31,14 @@ export {
   llmExtract,
   llmExtractFromText,
 } from './extract';
+
+export {
+  toolInteract,
+  resolveFormLocator,
+  toolFillForm,
+  toolDetectAccount,
+  toolCacheRead,
+  type FormField,
+  type SubmitTarget,
+  type InteractDeps,
+} from './form';
