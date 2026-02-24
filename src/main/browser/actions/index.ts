@@ -14,3 +14,12 @@ export {
   isAmbiguousClickRef,
   type ClickToolDeps,
 } from './click';
+
+export {
+  toolBatch,
+  toolReadTabs,
+  generateSourcesCollageHtml,
+  runBrowserViewBatchFallback,
+  MAX_BATCH_CONCURRENCY,
+  type LlmExtractorFn,
+} from './batch';
